@@ -51,18 +51,15 @@ const P1_BOOT_ENV: [&str; 15] = [
     "set c $A $B$C", "set c $c$D $E", "run c",
 ];
 
-// Where the unit finishes its install after this tool puts it in recovery mode:
-// the flasher page that offered this build. A prerelease (a version with a
-// pre-release part, 0.5.0-alpha2: the tag `flasher-companion-v0.5.0-alpha2`) is the
-// preview page's app and sends the unit back to /preview/, which may support
-// boards the live page does not yet; a release goes to the live page.
-// FPVOS_FLASHER_URL at build time overrides both.
-const LIVE_FLASHER_URL: &str = "https://gehee.github.io/fpvOS_flasher/";
-const PREVIEW_FLASHER_URL: &str = "https://gehee.github.io/fpvOS_flasher/preview/";
+// The flasher page that offered this build: its catalog is where the firmware
+// comes from, and the unit is sent back to it. A release is the live page's; a
+// prerelease named for a test page (0.1.1-preview1: the tag
+// `flasher-companion-v0.1.1-preview1`) is that page's, /preview1/; any other
+// prerelease (0.5.0-alpha2) is /preview/'s. build.rs works it out from the
+// version (flasher_page.rs); FPVOS_FLASHER_URL at build time overrides it.
 pub const FLASHER_URL: &str = match option_env!("FPVOS_FLASHER_URL") {
     Some(url) => url,
-    None if env!("CARGO_PKG_VERSION_PRE").is_empty() => LIVE_FLASHER_URL,
-    None => PREVIEW_FLASHER_URL,
+    None => env!("FPVOS_DEFAULT_FLASHER_URL"),
 };
 
 /// A supported board. The v2 bootloader is identical across all of them; only
@@ -839,12 +836,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_prerelease_hands_off_to_the_preview_page_a_release_to_the_live_one() {
-        if option_env!("FPVOS_FLASHER_URL").is_some() {
-            return;
+    include!("flasher_page.rs");
+
+    #[test]
+    fn a_prerelease_hands_off_to_its_test_page_a_release_to_the_live_one() {
+        let base = "https://gehee.github.io/fpvOS_flasher/";
+        assert_eq!(flasher_page_url(""), base);
+        assert_eq!(flasher_page_url("preview1"), format!("{base}preview1/"));
+        assert_eq!(flasher_page_url("preview1.2"), format!("{base}preview1/"));
+        assert_eq!(flasher_page_url("preview12"), format!("{base}preview12/"));
+        assert_eq!(flasher_page_url("preview"), format!("{base}preview/"));
+        assert_eq!(flasher_page_url("previewx"), format!("{base}preview/"));
+        assert_eq!(flasher_page_url("alpha2"), format!("{base}preview/"));
+        assert_eq!(flasher_page_url("5557639"), format!("{base}preview/"));
+        if option_env!("FPVOS_FLASHER_URL").is_none() {
+            assert_eq!(FLASHER_URL, flasher_page_url(env!("CARGO_PKG_VERSION_PRE")));
         }
-        let pre = !env!("CARGO_PKG_VERSION_PRE").is_empty();
-        assert_eq!(FLASHER_URL, if pre { PREVIEW_FLASHER_URL } else { LIVE_FLASHER_URL });
     }
 
     fn boards(d: Detected) -> Vec<&'static str> {

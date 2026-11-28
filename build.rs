@@ -27,7 +27,12 @@ fn main() {
         windows_icon(&target_env);
         winusb_helper();
     }
+    let pre = std::env::var("CARGO_PKG_VERSION_PRE").unwrap_or_default();
+    println!("cargo:rerun-if-changed=src/flasher_page.rs");
+    println!("cargo:rustc-env=FPVOS_DEFAULT_FLASHER_URL={}", flasher_page_url(&pre));
 }
+
+include!("src/flasher_page.rs");
 
 // The WinUSB driver helper (libwdi, built by windows/build-winusb-helper.sh),
 // embedded into the exe and written out when the driver is needed. Taken from

@@ -464,9 +464,28 @@ pub struct Release {
     pub md5: String,
 }
 
-/// The newest release in the flasher's catalog with an image for this board
-/// (and unit), as the page offers it first.
-pub fn pick_release(catalog: &Json, flasher: &str, t: &Target, unit: Option<&Unit>) -> Option<Release> {
+/// A catalog's link, as the page resolves it (new URL(link, catalog)): a full
+/// URL as it is, else beside the catalog. Enough for what a catalog holds: a
+/// path relative to its folder, or a URL of its own (a gist's file).
+pub fn resolve(catalog_url: &str, link: &str) -> String {
+    if link.contains("://") {
+        return link.to_string();
+    }
+    let dir = catalog_url.rfind('/').map_or("", |i| &catalog_url[..=i]);
+    format!("{dir}{link}")
+}
+
+/// The catalog a page points at, if it does: a page whose firmware/catalog.json
+/// is {"catalog": URL} (a test page whose catalog lives in a gist) hands off to
+/// that catalog, followed once.
+pub fn catalog_pointer(catalog: &Json, catalog_url: &str) -> Option<String> {
+    let link = catalog.get("catalog")?.str()?;
+    catalog.get("releases").is_none().then(|| resolve(catalog_url, link))
+}
+
+/// The newest release in the catalog with an image for this board (and unit),
+/// as the page offers it first; its file resolved against the catalog's URL.
+pub fn pick_release(catalog: &Json, catalog_url: &str, t: &Target, unit: Option<&Unit>) -> Option<Release> {
     for r in catalog.get("releases")?.arr() {
         for image in r.get("images").map(Json::arr).unwrap_or(&[]) {
             let for_board = image.get("devices").map(Json::arr).unwrap_or(&[]).iter().any(|d| d.str() == Some(t.device));
@@ -474,7 +493,7 @@ pub fn pick_release(catalog: &Json, flasher: &str, t: &Target, unit: Option<&Uni
             if for_board && for_unit {
                 return Some(Release {
                     release: r.get("release")?.str()?.to_string(),
-                    url: format!("{flasher}firmware/{}", image.get("file")?.str()?),
+                    url: resolve(catalog_url, image.get("file")?.str()?),
                     size: image.get("size")?.num()? as usize,
                     md5: image.get("md5")?.str()?.to_string(),
                 });
@@ -541,12 +560,20 @@ pub fn firmware(plan: &Plan, report: Report, cancel: &AtomicBool) -> Result<Bund
         let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         return check_bundle(bytes, t, plan.unit);
     }
-    let catalog_url = format!("{}firmware/catalog.json", plan.flasher);
+    let mut catalog_url = format!("{}firmware/catalog.json", plan.flasher);
     report(Update::Progress(None, "Looking for the newest fpvOS release".into()));
-    let text = download(&catalog_url, None, report, cancel)?;
-    let catalog = json::parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("The firmware list is damaged: {e}"))?;
+    let read = |url: &str| -> Result<Json, String> {
+        let text = download(url, None, report, cancel)?;
+        json::parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("The firmware list is damaged: {e}"))
+    };
+    let mut catalog = read(&catalog_url)?;
+    if let Some(next) = catalog_pointer(&catalog, &catalog_url) {
+        log(format!("firmware: {catalog_url} points at {next}"));
+        catalog = read(&next)?;
+        catalog_url = next;
+    }
     let unit_name = plan.unit.map(|u| format!(" for the {}", u.name)).unwrap_or_default();
-    let r = pick_release(&catalog, &plan.flasher, t, plan.unit)
+    let r = pick_release(&catalog, &catalog_url, t, plan.unit)
         .ok_or_else(|| format!("{catalog_url} lists no fpvOS release{unit_name} yet."))?;
     log(format!("firmware: fpvOS {} from {} ({} bytes, md5 {})", r.release, r.url, r.size, r.md5));
     let bytes = download(&r.url, Some(r.size), report, cancel)?;
@@ -954,7 +981,7 @@ mod tests {
             {"release":"2026.10.beta4","images":[{"devices":["fpvos-steadydigital"],"file":"d/fpvos.fwu","size":5,"md5":"m4"}]}]}"#,
         )
         .unwrap();
-        let base = "https://example/preview/";
+        let base = "https://example/preview/firmware/catalog.json";
         let gnd = target("p1-gnd").unwrap();
         let r = pick_release(&c, base, gnd, gnd.unit("vrx")).unwrap();
         assert_eq!((r.release.as_str(), r.url.as_str(), r.size, r.md5.as_str()),
@@ -962,5 +989,53 @@ mod tests {
         assert!(pick_release(&c, base, gnd, gnd.unit("goggles-pro")).is_none());
         assert_eq!(pick_release(&c, base, target("p1-air").unwrap(), None).unwrap().md5, "m3");
         assert_eq!(pick_release(&c, base, target("steadydigital").unwrap(), None).unwrap().release, "2026.10.beta4");
+    }
+
+    #[test]
+    fn a_test_page_points_at_a_catalog_in_a_gist_whose_files_are_links_of_their_own() {
+        let page = "https://gehee.github.io/fpvOS_flasher/preview1/firmware/catalog.json";
+        let gist = "https://gist.githubusercontent.com/gehee/abc/raw/catalog.json";
+        let pointer = json::parse(&format!(r#"{{"catalog":"{gist}"}}"#)).unwrap();
+        assert_eq!(catalog_pointer(&pointer, page).as_deref(), Some(gist));
+        // a relative pointer, beside the page's own
+        let rel = json::parse(r#"{"catalog":"other.json"}"#).unwrap();
+        assert_eq!(catalog_pointer(&rel, page).unwrap(), "https://gehee.github.io/fpvOS_flasher/preview1/firmware/other.json");
+        // a catalog with releases is the catalog, not a pointer
+        let full = json::parse(r#"{"catalog":"x","releases":[]}"#).unwrap();
+        assert!(catalog_pointer(&full, page).is_none());
+        let pinned = "https://gist.githubusercontent.com/gehee/abc/raw/1c2b7b2/fpvos-p1-air-x.fwu";
+        let c = json::parse(&format!(
+            r#"{{"releases":[{{"release":"2026.12.beta1-fe529882","images":[{{"devices":["fpvos-p1-air"],"file":"{pinned}","name":"fpvos.fwu","size":4,"md5":"m"}}]}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(pick_release(&c, gist, target("p1-air").unwrap(), None).unwrap().url, pinned);
+        assert_eq!(resolve(gist, "b/fpvos.fwu"), "https://gist.githubusercontent.com/gehee/abc/raw/b/fpvos.fwu");
+    }
+
+    // On the network: a page like /preview1/ (here a folder, through curl's
+    // file://) whose catalog is a pointer to the catalog gist, followed to the
+    // P1 HD VRX's bundle in the image gist, downloaded and checked.
+    //   cargo test --release -- --ignored preview1
+    #[test]
+    #[ignore]
+    fn preview1_catalog_in_a_gist_downloads_and_checks() {
+        let page = std::env::temp_dir().join(format!("fpvos-preview1-{}", std::process::id()));
+        std::fs::create_dir_all(page.join("firmware")).unwrap();
+        std::fs::write(
+            page.join("firmware/catalog.json"),
+            r#"{"catalog":"https://gist.githubusercontent.com/gehee/7be8435f8c398c29f9547ca2104771b0/raw/catalog.json"}"#,
+        )
+        .unwrap();
+        let gnd = target("p1-gnd").unwrap();
+        let plan = Plan { target: gnd, unit: gnd.unit("vrx"), file: None, flasher: format!("file://{}/", page.display()) };
+        let report = |u: Update| {
+            if let Update::Log(s) = u {
+                println!("{s}");
+            }
+        };
+        let b = firmware(&plan, &report, &AtomicBool::new(false)).unwrap();
+        let _ = std::fs::remove_dir_all(&page);
+        assert!(b.label.contains("2026.12.beta1-fe529882"), "{}", b.label);
+        assert_eq!(b.sha256, "b64a443d20fcd88d27b7f364646fee3a94abe72146ac095cd2ff79132a89d5fe");
     }
 }

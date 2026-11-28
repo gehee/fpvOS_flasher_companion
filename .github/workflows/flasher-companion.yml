@@ -10,10 +10,12 @@ name: flasher-companion
 #
 # Run it by pushing a tag like `flasher-companion-v0.4.5`, or by hand (workflow_dispatch,
 # which cuts a prerelease that does NOT become releases/latest). A tag with a
-# hyphen after the version is a prerelease too, named by the commit it builds
-# (`flasher-companion-v0.5.0-<commit>`, Cargo.toml's version 0.5.0-<commit>): the
-# flasher's preview page links it by its tag, the live page keeps the latest,
-# and the app itself hands off to /preview/ (src/engine.rs FLASHER_URL). Signing is
+# hyphen after the version is a prerelease too, its suffix the same as
+# Cargo.toml's version: named for a test page (`flasher-companion-v0.1.1-preview1`,
+# version 0.1.1-preview1) it is that page's app, reading its catalog and handing
+# the unit back to /preview1/; any other suffix (`-<commit>`, `-alpha2`) is
+# /preview/'s (src/flasher_page.rs). That page links it by its tag, the live page
+# keeps the latest. Signing is
 # optional and runs only when the repo has the secrets below; without them the
 # apps are unsigned and the user accepts the one-time "unidentified developer"
 # prompt.
