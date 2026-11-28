@@ -16,6 +16,7 @@
 // and `--help` attach to the console of the terminal that started them.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod clock;
 mod engine;
 mod hash;
 mod install;

@@ -145,6 +145,8 @@ const CMD_UPGRADE_STATUS: u32 = 118;
 fn cmd_name(cmd: u32) -> &'static str {
     match cmd {
         CMD_REBOOT => "REBOOT",
+        crate::clock::CMD_SET_LOCATION => "SET_LOCATION",
+        crate::clock::CMD_SET_TIME => "SET_TIME",
         CMD_FIND_DEVICE => "FIND_DEVICE",
         CMD_REMOTE_UPGRADE => "REMOTE_UPGRADE",
         CMD_FILE_START => "FILE_START",
@@ -351,7 +353,11 @@ impl Session {
 
     /// A control request: status 0 and the unit's text, or its reason.
     fn control(&mut self, cmd: u32, payload: &[u8]) -> Result<String, String> {
-        let f = self.request(cmd, payload, 30_000, 0)?;
+        self.control_within(cmd, payload, 30_000, 0)
+    }
+
+    fn control_within(&mut self, cmd: u32, payload: &[u8], timeout_ms: u64, retry_ms: u64) -> Result<String, String> {
+        let f = self.request(cmd, payload, timeout_ms, retry_ms)?;
         let detail = cstr(&f.payload, 4, 64);
         if f.payload.len() != 68 {
             return Err(format!("The unit's reply to {} was damaged ({} bytes).", cmd_name(cmd), f.payload.len()));
@@ -777,7 +783,7 @@ pub fn install(plan: &Plan, bundle: &Bundle, report: Report, cancel: &AtomicBool
     log(format!("restart: {detail}"));
     wait_gone(&mut s, Duration::from_secs(30))?;
     drop(s);
-    let (_s, after) = find_unit(t, Duration::from_secs(180), report, cancel)?;
+    let (mut s, after) = find_unit(t, Duration::from_secs(180), report, cancel)?;
     if after.firmware != bundle.sha256 {
         return Err(format!(
             "The unit restarted, but on another firmware ({}) than the one installed ({}).",
@@ -789,7 +795,48 @@ pub fn install(plan: &Plan, bundle: &Bundle, report: Report, cancel: &AtomicBool
         "steadydigital" => "SteadyDigital",
         _ => "unit",
     });
-    Ok(format!("fpvOS {} is installed on your {what}, and it restarted on it.", bundle.label))
+    // a goggle's clock and time zone, as the web flasher sets them (not an air unit's)
+    let clock = if t.id == "p1-air" { None } else { Some(set_clock(&mut s, &log)) };
+    let done = format!("fpvOS {} is installed on your {what}, and it restarted on it.", bundle.label);
+    Ok(match clock {
+        Some(ClockSet { time: Some(kept), .. }) if kept.starts_with("set, and kept") => {
+            format!("{done} Its clock and time zone are set from this computer's.")
+        }
+        Some(ClockSet { time: Some(_), .. }) => format!("{done} Its clock is set until it is switched off."),
+        _ => done,
+    })
+}
+
+/// What a goggle said to SET_LOCATION and SET_TIME (None: it refused, or
+/// an older fpvOS that does not know it; logged, never a failed install).
+struct ClockSet {
+    #[allow(dead_code)]
+    location: Option<crate::clock::Location>,
+    time: Option<String>,
+}
+
+fn set_clock(s: &mut Session, log: &dyn Fn(String)) -> ClockSet {
+    use crate::clock::*;
+    let mut done = ClockSet { location: None, time: None };
+    let where_ = host_location();
+    match encode_location(&where_).and_then(|p| s.control_within(CMD_SET_LOCATION, &p, 5000, 1500)) {
+        Ok(_) => {
+            let zone = if where_.zone.is_empty() { "a fixed offset" } else { &where_.zone };
+            let country = if where_.country.is_empty() { String::new() } else { format!(", country {}", where_.country) };
+            log(format!("gave the goggle the time zone {zone} ({}){country}", where_.tz));
+            done.location = Some(where_);
+        }
+        Err(e) => log(format!("the goggle did not take this computer's time zone: {e}")),
+    }
+    let ms = now_ms();
+    match s.control_within(CMD_SET_TIME, &encode_time(ms), 5000, 1500) {
+        Ok(detail) => {
+            log(format!("set the goggle's clock to {} ms since 1970: {detail}", ms));
+            done.time = Some(detail);
+        }
+        Err(e) => log(format!("the goggle did not take this computer's time: {e}")),
+    }
+    done
 }
 
 #[cfg(test)]

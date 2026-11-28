@@ -2,6 +2,9 @@
 // updater (Linux: it needs the receiver built from an fpvOS checkout):
 //   install-e2e <board> <unit|-> <flasher base URL> [file]
 #[allow(dead_code)]
+#[path = "../../../src/clock.rs"]
+mod clock;
+#[allow(dead_code)]
 #[path = "../../../src/hash.rs"]
 mod hash;
 #[allow(dead_code)]

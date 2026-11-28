@@ -16,7 +16,7 @@ subprocess.run([sys.executable, str(PKG / 'generate-profile.py'), str(PKG / 'bac
 subprocess.run(['cc', '-O2', '-c', str(shim), '-o', str(work / 'shim.o')], check=True)
 (work / 'shim.h').write_text('#include <stdio.h>\nFILE *shim_fopen(const char *, const char *);\n')
 subprocess.run(['cc', '-O2', '-Wall', '-Werror', f'-DCLEAN_BOOT_MARKER="{work}/clean-boot"', f'-DUSB_MODE_FILE="{work}/usb-mode"',
-                f'-DLOCATION_FILE="{work}/location"', f'-DVERSION_FILE="{work}/fpvos-version"', '-include', str(work / 'shim.h'),
+                f'-DLOCATION_FILE="{work}/location"', f'-DCLOCK_FILE="{work}/clock"', f'-DRTC_DEVICE="{work}/rtc"', f'-DVERSION_FILE="{work}/fpvos-version"', '-include', str(work / 'shim.h'),
                 '-Dfopen=shim_fopen', '-I' + str(PKG / 'src'), str(PKG / 'src/receiver.c'), str(work / 'profile.c'), str(work / 'shim.o'),
                 '-o', str(work / 'receiver')], check=True)
 (work / 'fpvos-version').write_text('2026.11.beta1\n')
@@ -81,7 +81,7 @@ class Unit:
 
 def scenario(name, refuse=False):
     print(f'--- {name}')
-    for f in ('calls', 'installed', 'installed-next', 'reboot-requested', 'refuse-clean', 'stage/status'):
+    for f in ('calls', 'installed', 'installed-next', 'reboot-requested', 'refuse-clean', 'stage/status', 'clock', 'location'):
         try: (work / f).unlink()
         except FileNotFoundError: pass
     if refuse: (work / 'refuse-clean').touch()
@@ -127,6 +127,10 @@ rc, out, calls = scenario('install over recovery, restart, check')
 if rc != 0 or not any(l.startswith('RESULT OK fpvOS 2026.11.beta1 is installed on your P1 HD VRX') for l in out): fails.append(f'install: rc {rc}')
 if calls != ['clean', 'install', 'reboot']: fails.append(f'helper calls {calls}')
 if not any(sha in l for l in out): fails.append('restarted unit not checked against the bundle hash')
+# then the goggle's zone and clock, as the web flasher gives them (no battery clock here)
+if not (work / 'location').exists() or "TZ='" not in (work / 'location').read_text(): fails.append('no time zone given')
+if not (work / 'clock').exists() or abs(float((work / 'clock').read_text()) - time.time()) > 120: fails.append('clock not set')
+if not any('Its clock is set until it is switched off.' in l for l in out): fails.append('clock not in the result')
 rc, out, calls = scenario('the unit refuses update mode, and says why', refuse=True)
 if rc == 0 or not any('fpvOS refused REBOOT (status -1): GPT 1: no usr_log partition' in l for l in out): fails.append(f'refusal: rc {rc}')
 if 'install' in calls: fails.append('installed after a refusal')

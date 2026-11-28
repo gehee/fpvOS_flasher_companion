@@ -16,6 +16,8 @@ for f in kernel.img betafpv-p1-gnd.dtb recovery-initrd.img manifest.json; do
   copy "assets/p1-gnd-updater/browser-v1/$f" "assets/p1-gnd-updater/browser-v1/$f"
 done
 for f in ChakraPetch-Medium.ttf ChakraPetch-SemiBold.ttf OFL.txt; do copy "fonts/$f" "fonts/$f"; done
+# the time zones a goggle is given after an install, as the page has them
+python3 -I tools/zones-json.py "$FLASHER/zones.js" assets/zones.json
 pin() {
   local sum; sum=$(shasum -a 256 "$2" | cut -d' ' -f1)
   sed -i.bak "s/^const $1: &str = \"[0-9a-f]*\";/const $1: \&str = \"$sum\";/" src/engine.rs && rm -f src/engine.rs.bak
