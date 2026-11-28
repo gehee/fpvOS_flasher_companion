@@ -391,6 +391,10 @@ pub struct FlasherCompanionApp {
     /// its memory by an attempt that did not finish.
     probe: Probe,
     wrote: bool,
+    /// The install stopped because another program (the flasher page in a
+    /// browser) held the unit's port: the installer still runs in memory, so
+    /// Install fpvOS goes on from there once that is closed.
+    resume_install: bool,
     done_message: Option<String>,
     ctx: Option<egui::Context>,
     /// When the run began (each log line says how long after), and where its
@@ -461,6 +465,7 @@ impl FlasherCompanionApp {
             stage_start: None,
             probe: Probe::None,
             wrote: false,
+            resume_install: false,
             done_message: None,
             ctx: None,
             run_start: None,
@@ -500,6 +505,7 @@ impl FlasherCompanionApp {
         self.jobs = None;
         self.detail.clear();
         self.wrote = false;
+        self.resume_install = false;
         self.done_message = None;
     }
 
@@ -657,6 +663,22 @@ impl FlasherCompanionApp {
     }
 
 
+    /// After a busy port (resume_install): the installer still runs in the
+    /// unit's memory and the firmware is at hand, so the install picks up
+    /// where it stopped, waiting for the installer's port.
+    fn resume(&mut self, ctx: &egui::Context) {
+        self.resume_install = false;
+        self.note("the port is free again, by the user's word: on with the install".into());
+        for (_, mark) in self.steps.iter_mut() {
+            if *mark == Mark::Failed {
+                *mark = Mark::Active;
+            }
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        self.phase = Phase::Running;
+        self.start_install(ctx);
+    }
+
     /// The install, once the installer runs: update mode, send, install,
     /// restart on fpvOS, checked.
     fn start_install(&mut self, ctx: &egui::Context) {
@@ -745,6 +767,11 @@ impl FlasherCompanionApp {
                 if let (Some(ctx), Some(board)) = (self.ctx.clone(), self.run_board) {
                     self.start_engine(&ctx, board);
                 }
+            }
+            Job::Installed(Err(e)) if e.starts_with(install::PORT_BUSY) => {
+                self.fail(e);
+                self.resume_install = true;
+                self.save_log();
             }
             Job::Firmware(Err(e)) | Job::Installed(Err(e)) => {
                 self.fail(e);
@@ -1075,6 +1102,10 @@ impl FlasherCompanionApp {
                 "Dry run complete",
                 "The bootloader was checked, and the installer loaded and verified in memory but not started. Unplug the unit to return it to stock.",
             ),
+            Phase::Failed(_) if self.resume_install => (
+                "Close the fpvOS flasher tabs",
+                "Your browser has the unit's USB port open, so this app can't reach it. Close every fpvOS flasher tab (or press Disconnect in it), then press Install fpvOS: the install goes on from here, with the installer already in the unit's memory.",
+            ),
             Phase::Failed(_) if self.wrote => (
                 "The install stopped",
                 "Keep the unit powered, and send the log below when you ask for help. Stock is still on the other bank.",
@@ -1121,6 +1152,7 @@ impl FlasherCompanionApp {
             (Phase::Running, _) => state_word(ui, "Installing", DATA, true),
             (Phase::Done { dry_run: false }, _) => state_word(ui, "fpvOS installed", ACCENT, false),
             (Phase::Done { dry_run: true }, _) => state_word(ui, "Dry run done", ACCENT, false),
+            (Phase::Failed(_), _) if self.resume_install => state_word(ui, "Waiting", WARN, false),
             (Phase::Failed(_), _) => state_word(ui, "Stopped", ERROR, false),
         }
         ui.add_space(2.0);
@@ -1212,7 +1244,7 @@ impl FlasherCompanionApp {
         // The error, in full.
         if let Phase::Failed(message) = &self.phase {
             ui.add_space(8.0);
-            note_box(ui, ERROR, |ui| {
+            note_box(ui, if self.resume_install { WARN } else { ERROR }, |ui| {
                 ui.label(body(message, 14.0, TEXT));
             });
         }
@@ -1303,6 +1335,16 @@ impl FlasherCompanionApp {
             Phase::Done { dry_run: true } => {
                 ui.add_space(20.0);
                 if button(ui, "Done", Look::Outline, true, full) {
+                    self.reset();
+                }
+            }
+            Phase::Failed(_) if self.resume_install => {
+                ui.add_space(20.0);
+                if button(ui, "Install fpvOS", Look::Solid, true, full) {
+                    self.resume(ctx);
+                }
+                ui.add_space(8.0);
+                if link(ui, "Start over", QUIET) {
                     self.reset();
                 }
             }

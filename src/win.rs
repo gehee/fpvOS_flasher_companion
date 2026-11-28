@@ -305,10 +305,12 @@ impl ComPort {
         unsafe {
             let h = CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null_mut(), OPEN_EXISTING, 0, null_mut());
             if h == INVALID_HANDLE_VALUE {
-                return Err(format!(
-                    "Could not open {name} (Windows error {}): close any other program or browser tab using it.",
-                    GetLastError()
-                ));
+                let e = GetLastError();
+                // ERROR_ACCESS_DENIED: a COM port is opened by one program at a time
+                if e == 5 {
+                    return Err(crate::serial::busy_error(name));
+                }
+                return Err(format!("Could not open {name} (Windows error {e}): close any other program or browser tab using it."));
             }
             let mut dcb = [0u32; 7];
             dcb[0] = 28;

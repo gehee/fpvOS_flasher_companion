@@ -588,11 +588,42 @@ pub fn firmware(plan: &Plan, report: Report, cancel: &AtomicBool) -> Result<Bund
 // ---- Finding the unit -----------------------------------------------------
 
 /// The recovery's serial port: the first candidate that answers as this board.
+/// The start of find_unit's error when the unit's port stays held by another
+/// program: the installer runs, so the window asks for the tabs to be closed
+/// and goes on from there.
+pub const PORT_BUSY: &str = "Another program has the unit's USB port open";
+
+/// Since when a present port has refused us as in use: a few seconds of it is
+/// someone else's open (the flasher page in a browser), not the unit
+/// restarting, and the wait ends saying so.
+#[derive(Default)]
+struct BusyWatch {
+    since: Option<Instant>,
+}
+
+impl BusyWatch {
+    fn see(&mut self, busy: Option<&str>, now: Instant) -> Option<String> {
+        let Some(name) = busy else {
+            self.since = None;
+            return None;
+        };
+        let since = *self.since.get_or_insert(now);
+        (now.duration_since(since) >= Duration::from_secs(3)).then(|| {
+            format!(
+                "{PORT_BUSY} ({name}): most likely the fpvOS flasher page in your browser. \
+                 The installer is running on the unit and waits for this app."
+            )
+        })
+    }
+}
+
 fn find_unit(t: &Target, within: Duration, report: Report, cancel: &AtomicBool) -> Result<(Session, DeviceInfo), String> {
     let log = |s: String| report(Update::Log(s));
     let deadline = Instant::now() + within;
     let mut said = std::collections::HashSet::new();
+    let mut watch = BusyWatch::default();
     loop {
+        let mut busy = None;
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled.".into());
         }
@@ -603,6 +634,9 @@ fn find_unit(t: &Target, within: Duration, report: Report, cancel: &AtomicBool) 
                     // a port that went (the unit restarting) is no news
                     if serial::present(&name) && said.insert(format!("{name}{e}")) {
                         log(format!("connect: {e}"));
+                    }
+                    if e.contains(serial::BUSY) && serial::present(&name) {
+                        busy = Some(name.clone());
                     }
                     continue;
                 }
@@ -628,6 +662,9 @@ fn find_unit(t: &Target, within: Duration, report: Report, cancel: &AtomicBool) 
                     }
                 }
             }
+        }
+        if let Some(e) = watch.see(busy.as_deref(), Instant::now()) {
+            return Err(e);
         }
         if Instant::now() >= deadline {
             return Err(
@@ -1010,6 +1047,26 @@ mod tests {
         .unwrap();
         assert_eq!(pick_release(&c, gist, target("p1-air").unwrap(), None).unwrap().url, pinned);
         assert_eq!(resolve(gist, "b/fpvos.fwu"), "https://gist.githubusercontent.com/gehee/abc/raw/b/fpvos.fwu");
+    }
+
+    // A port held by another program, as Chrome holds one the flasher page
+    // opened: named after 3 seconds of it, not after the 90-second wait; a
+    // port that frees up or goes (the unit restarting) starts the count again.
+    #[test]
+    fn a_port_held_by_another_program_is_named_within_seconds() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = BusyWatch::default();
+        assert!(w.see(Some("/dev/cu.usbmodem103"), at(0)).is_none());
+        assert!(w.see(Some("/dev/cu.usbmodem103"), at(2)).is_none());
+        let e = w.see(Some("/dev/cu.usbmodem103"), at(3)).unwrap();
+        assert!(e.starts_with(PORT_BUSY) && e.contains("/dev/cu.usbmodem103") && e.contains("flasher page"), "{e}");
+        let mut w = BusyWatch::default();
+        assert!(w.see(Some("x"), at(0)).is_none());
+        assert!(w.see(None, at(2)).is_none());
+        assert!(w.see(Some("x"), at(4)).is_none());
+        assert!(w.see(Some("x"), at(7)).is_some());
+        assert!(serial::busy_error("/dev/cu.usbmodem103").contains(serial::BUSY));
     }
 
     // On the network: a page like /preview1/ (here a folder, through curl's

@@ -50,6 +50,16 @@ pub fn present(name: &str) -> bool {
     }
 }
 
+/// In an open's error when another program holds the port (a browser tab of
+/// the fpvOS flasher, most often): the install waits on it rather than
+/// treating the unit as silent.
+pub const BUSY: &str = "is in use by another program";
+
+/// The error for a port someone else holds, the same on every OS.
+pub fn busy_error(name: &str) -> String {
+    format!("{name} {BUSY}: close any other program or browser tab using it.")
+}
+
 pub fn open(name: &str) -> Result<Box<dyn Port>, String> {
     #[cfg(target_os = "windows")]
     {
@@ -122,7 +132,11 @@ mod unix {
                 .write(true)
                 .custom_flags(O_NOCTTY | O_NONBLOCK)
                 .open(name)
-                .map_err(|e| format!("Could not open {name}: {e}. Close any other program or browser tab using it."))?;
+                .map_err(|e| match e.raw_os_error() {
+                    // EBUSY: macOS and Linux refuse a second open of a tty in exclusive use
+                    Some(16) => super::busy_error(name),
+                    _ => format!("Could not open {name}: {e}. Close any other program or browser tab using it."),
+                })?;
             let fd = file.as_raw_fd();
             let mut t = [0u8; 256];
             unsafe {
