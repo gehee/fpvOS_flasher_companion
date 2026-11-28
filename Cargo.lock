@@ -1120,11 +1120,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "fpvos-recovery"
-version = "0.5.0-5557639"
+name = "fpvos-flasher-companion"
+version = "0.1.0-dev"
 dependencies = [
  "eframe",
  "embed-resource",
+ "raw-window-handle",
 ]
 
 [[package]]

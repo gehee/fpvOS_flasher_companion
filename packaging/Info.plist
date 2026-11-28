@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Bundle template for "fpvOS Recovery.app". The recovery-app workflow copies
+<!-- Bundle template for "fpvOS Flasher Companion.app". The flasher-companion workflow copies
      this into Contents/Info.plist and substitutes __VERSION__ with the crate
      version. The app is a normal (non-sandboxed) GUI that self-elevates for the
      USB step via osascript; it needs no special entitlements. -->
@@ -7,17 +7,17 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>fpvOS Recovery</string>
+    <string>fpvOS Flasher Companion</string>
     <key>CFBundleDisplayName</key>
-    <string>fpvOS Recovery</string>
+    <string>fpvOS Flasher Companion</string>
     <key>CFBundleIdentifier</key>
-    <string>com.gehee.fpvos-recovery</string>
+    <string>com.gehee.fpvos-flasher-companion</string>
     <key>CFBundleVersion</key>
     <string>__VERSION__</string>
     <key>CFBundleShortVersionString</key>
     <string>__VERSION__</string>
     <key>CFBundleExecutable</key>
-    <string>fpvos-recovery</string>
+    <string>fpvos-flasher-companion</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>

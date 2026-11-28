@@ -16,5 +16,5 @@ if (-not $env:LIBUSB_LIB_DIR) {
 
 cargo build --release
 
-Write-Host "Built target\release\fpvos-recovery.exe"
-Write-Host "Run it:  .\target\release\fpvos-recovery.exe"
+Write-Host "Built target\release\fpvos-flasher-companion.exe"
+Write-Host "Run it:  .\target\release\fpvos-flasher-companion.exe"

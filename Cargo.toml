@@ -1,12 +1,16 @@
 [package]
-name = "fpvos-recovery"
-version = "0.5.0-5557639"
+name = "fpvos-flasher-companion"
+version = "0.1.0-dev"
 license-file = "LICENSE"
 edition = "2021"
 build = "build.rs"
 
 [dependencies]
 eframe = "0.29"
+
+# Windows: the window's handle, to give its title bar the app's dark colour
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 
 [profile.release]
 opt-level = 2

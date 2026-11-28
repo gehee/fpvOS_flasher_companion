@@ -75,12 +75,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "fpvOS"
-      VALUE "FileDescription", "fpvOS Recovery"
+      VALUE "FileDescription", "fpvOS Flasher Companion"
       VALUE "FileVersion", "{ver}"
-      VALUE "InternalName", "fpvos-recovery"
+      VALUE "InternalName", "fpvos-flasher-companion"
       VALUE "LegalCopyright", "fpvOS contributors"
-      VALUE "OriginalFilename", "fpvOS Recovery.exe"
-      VALUE "ProductName", "fpvOS Recovery"
+      VALUE "OriginalFilename", "fpvOS Flasher Companion.exe"
+      VALUE "ProductName", "fpvOS Flasher Companion"
       VALUE "ProductVersion", "{ver}"
       VALUE "Comments", "Puts an fpvOS-compatible FPV unit into fpvOS recovery mode over USB. https://github.com/gehee/fpvOS_recovery"
     END

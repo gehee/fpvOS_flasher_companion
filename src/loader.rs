@@ -155,14 +155,17 @@ struct DeviceDescriptor {
 /// devices are connected, as (a stock P1 1d6b:0101 - the classes of its USB
 /// interfaces, empty if unreadable -, SteadyDigital stock 1d6b:0210,
 /// bootloader 1d6b:0100). Used by the UI to show what is plugged in.
-pub fn present() -> (Option<Vec<u8>>, bool, bool) {
+/// What is plugged in: a stock P1 (its interface classes), a stock
+/// SteadyDigital, the bootloader, and a unit already on fpvOS (its updater,
+/// 1d6b:0104, on any board).
+pub fn present() -> (Option<Vec<u8>>, bool, bool, bool) {
     let mut ctx: *mut c_void = std::ptr::null_mut();
     if unsafe { libusb_init(&mut ctx) } != 0 {
-        return (None, false, false);
+        return (None, false, false, false);
     }
     let mut list: *mut *mut c_void = std::ptr::null_mut();
     let n = unsafe { libusb_get_device_list(ctx, &mut list) };
-    let (mut p1, mut sd, mut boot) = (None, false, false);
+    let (mut p1, mut sd, mut boot, mut fpvos) = (None, false, false, false);
     if n > 0 && !list.is_null() {
         for i in 0..n {
             let dev = unsafe { *list.offset(i) };
@@ -174,6 +177,7 @@ pub fn present() -> (Option<Vec<u8>>, bool, bool) {
                 match d.id_product {
                     PID => boot = true,
                     0x0210 => sd = true,
+                    0x0104 => fpvos = true,
                     #[cfg(not(target_os = "windows"))]
                     0x0101 => p1 = Some(interface_classes(dev)),
                     #[cfg(target_os = "windows")]
@@ -185,7 +189,7 @@ pub fn present() -> (Option<Vec<u8>>, bool, bool) {
         unsafe { libusb_free_device_list(list, 1) };
     }
     unsafe { libusb_exit(ctx) };
-    (p1, sd, boot)
+    (p1, sd, boot, fpvos)
 }
 
 // ---- Protocol / layout constants (fpvOS_flasher v2, this unit) --------------

@@ -1,0 +1,10 @@
+[package]
+name = "install-e2e"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: not part of the app's build.
+[workspace]
+
+[dependencies]

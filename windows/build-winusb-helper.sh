@@ -2,7 +2,7 @@
 # Build fpvos-winusb.exe: libwdi's wdi-simple, cross-compiled with MinGW-w64
 # (x86_64-w64-mingw32-gcc on macOS or Linux) and patched to bind Windows'
 # inbox WinUSB driver (Windows 8 and later) without the WDK coinstallers.
-# fpvOS Recovery runs it, elevated, as:
+# fpvOS Flasher Companion runs it, elevated, as:
 #   fpvos-winusb.exe --vid 0x1D6B --pid 0x0100 --type 0 ...
 # which binds WinUSB to the bootloader's hardware id only.
 # libwdi is LGPL-3.0 (https://github.com/pbatard/libwdi); the patch is
@@ -56,12 +56,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "fpvOS"
-      VALUE "FileDescription", "fpvOS Recovery USB driver setup (libwdi)"
+      VALUE "FileDescription", "fpvOS Flasher Companion USB driver setup (libwdi)"
       VALUE "FileVersion", "1.5.1"
       VALUE "InternalName", "fpvos-winusb"
       VALUE "LegalCopyright", "libwdi: Pete Batard and contributors, LGPL-3.0"
       VALUE "OriginalFilename", "fpvos-winusb.exe"
-      VALUE "ProductName", "fpvOS Recovery"
+      VALUE "ProductName", "fpvOS Flasher Companion"
       VALUE "ProductVersion", "1.5.1"
       VALUE "Comments", "Binds Windows' WinUSB driver to the fpvOS recovery bootloader (USB 1D6B:0100) only. https://github.com/gehee/fpvOS_recovery"
     END

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the fpvOS Recovery app icons from the fpvOS wordmark.
+"""Build the fpvOS Flasher Companion app icons from the fpvOS wordmark.
 
     python3 make-icons.py WORDMARK.png      (needs Pillow; macOS for the .icns)
 

@@ -9,13 +9,16 @@
 //! status file; otherwise it runs the flow in-process over a channel.
 
 use crate::engine::{self, Board, Detected, Step, Update, FLASHER_URL};
+use crate::install;
 use crate::shot::Shot;
 use eframe::egui::{
     self, text::LayoutJob, vec2, Align, Color32, CursorIcon, FontFamily, FontId, Layout, Margin, Rect, RichText, Sense,
     Stroke, TextFormat,
 };
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // KESTREL palette (the flasher's CSS variables).
@@ -197,6 +200,25 @@ fn progress_bar(ui: &mut egui::Ui, frac: f32) {
     ui.painter().rect_filled(fill, 3.0, ACCENT);
 }
 
+/// A bar for work whose progress is not known: a segment sweeping across,
+/// so the user sees it is still going. Needs repainting while it shows.
+fn activity_bar(ui: &mut egui::Ui, since: Instant) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    ui.painter().rect_filled(r, 3.0, SUNK);
+    let seg = r.width() * 0.22;
+    let phase = (since.elapsed().as_secs_f32() / 1.6).fract();
+    let x0 = r.left() - seg + phase * (r.width() + seg);
+    let fill = Rect::from_min_max(egui::pos2(x0.max(r.left()), r.top()), egui::pos2((x0 + seg).min(r.right()), r.bottom()));
+    if fill.width() > 0.0 {
+        ui.painter().rect_filled(fill, 3.0, ACCENT);
+    }
+}
+
+fn fmt_elapsed(since: Instant) -> String {
+    let s = since.elapsed().as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mark {
     Pending,
@@ -250,25 +272,66 @@ fn step_row(ui: &mut egui::Ui, mark: Mark, label: &str, extra: impl FnOnce(&mut 
     });
 }
 
-fn step_label(step: Step) -> &'static str {
-    match step {
-        Step::Authorize => "Allow access to USB",
-        Step::Reboot => "Restart the unit into its bootloader",
-        Step::Driver => "Install the USB driver",
-        Step::Verify => "Check the bootloader",
-        Step::Load => "Load fpvOS recovery into memory",
-        Step::Boot => "Start recovery mode",
+/// One line of the install: fetching the firmware, the engine's steps that
+/// start fpvOS's installer in the unit's memory, then the install itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stage {
+    Download,
+    Run(Step),
+    Send,
+    Install,
+    Restart,
+}
+
+fn stage_label(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Download => "Download fpvOS",
+        Stage::Run(Step::Authorize) => "Allow access to USB",
+        Stage::Run(Step::Reboot) => "Restart the unit into its bootloader",
+        Stage::Run(Step::Driver) => "Install the USB driver",
+        Stage::Run(Step::Verify) => "Check the bootloader",
+        Stage::Run(Step::Load) => "Load the fpvOS installer into memory",
+        Stage::Run(Step::Boot) => "Start the installer",
+        Stage::Send => "Send fpvOS to the unit",
+        Stage::Install => "Install it",
+        Stage::Restart => "Restart on fpvOS",
     }
 }
 
-/// What the user should know (or do) while a step runs.
-fn step_detail(step: Step) -> Option<&'static str> {
-    match step {
-        Step::Authorize => Some("Enter your Mac password in the dialog that opened."),
-        Step::Reboot => Some("The unit disconnects and comes back as its bootloader."),
-        Step::Driver => Some("Approve the Windows prompt. It happens once per computer."),
-        Step::Verify | Step::Load | Step::Boot => None,
+/// What the user should know (or do) while a stage runs.
+fn stage_detail(stage: Stage) -> Option<&'static str> {
+    match stage {
+        Stage::Run(Step::Authorize) => Some("Enter your Mac password in the dialog that opened."),
+        Stage::Run(Step::Reboot) => Some("The unit disconnects and comes back as its bootloader."),
+        Stage::Run(Step::Driver) => Some("Approve the Windows prompt. It happens once per computer."),
+        Stage::Install => Some("fpvOS goes on the bank stock is not on: stock stays on the other one."),
+        _ => None,
     }
+}
+
+/// A unit on fpvOS's USB id, asked once what it is.
+enum Probe {
+    None,
+    Asking(Receiver<Result<install::FpvosUnit, String>>),
+    Known(Result<install::FpvosUnit, String>),
+}
+
+/// What fpvOS's updater calls the board, as people know it.
+fn hardware_name(hw: &str) -> &'static str {
+    match hw {
+        "P1_SKY" => "BETAFPV P1 Air",
+        "P1_GND" => "BETAFPV P1 ground unit",
+        "SteadyDigital" => "Skyzone SteadyDigital",
+        "Gnd485" => "Caddx Ascent VRX",
+        _ => "A unit on fpvOS",
+    }
+}
+
+/// From the threads that fetch the firmware and install it.
+enum Job {
+    Up(install::Update),
+    Firmware(Result<install::Bundle, String>),
+    Installed(Result<String, String>),
 }
 
 fn fmt_eta(secs: f32) -> String {
@@ -295,7 +358,7 @@ enum RunSource {
     File { file: std::fs::File, buf: String },
 }
 
-pub struct RecoveryApp {
+pub struct FlasherCompanionApp {
     source: RunSource,
     det_rx: Option<Receiver<Detected>>,
     started_detect: bool,
@@ -305,7 +368,7 @@ pub struct RecoveryApp {
     /// The unit being recovered: kept while running and after, whatever the
     /// live detection says as it reboots.
     run_board: Option<Board>,
-    steps: Vec<(Step, Mark)>,
+    steps: Vec<(Stage, Mark)>,
     progress: Option<f32>,
     load_start: Option<(Instant, usize)>,
     eta: Option<f32>,
@@ -313,6 +376,23 @@ pub struct RecoveryApp {
     notice: Option<String>,
     log: Vec<String>,
     show_log: bool,
+    /// The unit the user said it is (P1 ground units: fpvOS differs by
+    /// screen), the firmware once fetched, the threads' messages, what they
+    /// are at, whether writing began, and how it ended.
+    unit_pick: Option<&'static install::Unit>,
+    bundle: Option<Arc<install::Bundle>>,
+    jobs: Option<Receiver<Job>>,
+    cancel: Arc<AtomicBool>,
+    detail: String,
+    /// When the running stage began (its elapsed time, where the unit gives
+    /// no progress).
+    stage_start: Option<Instant>,
+    /// A unit on fpvOS's USB id: installed fpvOS, or an installer left in
+    /// its memory by an attempt that did not finish.
+    probe: Probe,
+    wrote: bool,
+    done_message: Option<String>,
+    ctx: Option<egui::Context>,
     /// When the run began (each log line says how long after), and where its
     /// log was saved once it ended.
     run_start: Option<Instant>,
@@ -355,7 +435,7 @@ fn asq(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-impl RecoveryApp {
+impl FlasherCompanionApp {
     fn new(dry_run: bool, shot: Option<Shot>) -> Self {
         Self {
             source: RunSource::None,
@@ -373,6 +453,16 @@ impl RecoveryApp {
             notice: None,
             log: Vec::new(),
             show_log: false,
+            unit_pick: None,
+            bundle: None,
+            jobs: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            detail: String::new(),
+            stage_start: None,
+            probe: Probe::None,
+            wrote: false,
+            done_message: None,
+            ctx: None,
             run_start: None,
             log_file: None,
             dry_run,
@@ -396,6 +486,7 @@ impl RecoveryApp {
 
     /// Back to the start screen, ready for this or another unit.
     fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         self.phase = Phase::Idle;
         self.run_board = None;
         self.steps.clear();
@@ -404,40 +495,105 @@ impl RecoveryApp {
         self.eta = None;
         self.winusb = None;
         self.board_pick = None;
+        self.unit_pick = None;
+        self.bundle = None;
+        self.jobs = None;
+        self.detail.clear();
+        self.wrote = false;
+        self.done_message = None;
     }
 
-    fn start_run(&mut self, ctx: &egui::Context, board: Board) {
+    /// The board being installed, as the install knows it.
+    fn install_target(&self) -> Option<&'static install::Target> {
+        self.run_board.and_then(|b| install::target(b.id()))
+    }
+
+    fn plan(&self) -> Option<install::Plan> {
+        Some(install::Plan {
+            target: self.install_target()?,
+            unit: self.unit_pick,
+            file: None,
+            flasher: FLASHER_URL.to_string(),
+        })
+    }
+
+    /// Install fpvOS on BOARD: first the firmware (downloaded and checked
+    /// before anything touches the unit), then the installer started in its
+    /// memory (start_engine), then the install (start_install).
+    fn start(&mut self, ctx: &egui::Context, board: Board) {
+        let unit = self.unit_pick;
         self.reset();
+        self.unit_pick = unit;
+        self.cancel = Arc::new(AtomicBool::new(false));
         self.log.clear();
         self.log_file = None;
         self.run_start = Some(Instant::now());
         self.note(format!(
-            "fpvOS Recovery {} on {} {}, {} (UTC {}); the unit is a {}, handed off to {}",
+            "fpvOS Flasher Companion {} on {} {}, {} (UTC {}); the unit is a {}{}; firmware from {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
-            if self.dry_run { "dry run" } else { "recovery" },
+            if self.dry_run { "dry run" } else { "install" },
             utc_now(),
             board.label(),
+            self.unit_pick.map(|u| format!(" ({})", u.name)).unwrap_or_default(),
             FLASHER_URL
         ));
         self.notice = None;
         self.phase = Phase::Running;
         self.run_board = Some(board);
         let dry = self.dry_run;
-        let elevate = engine::needs_elevation();
-        if elevate {
-            self.steps.push((Step::Authorize, Mark::Active));
+        if !dry {
+            self.steps.push((Stage::Download, Mark::Pending));
+        }
+        if engine::needs_elevation() {
+            self.steps.push((Stage::Run(Step::Authorize), Mark::Pending));
         }
         for step in [Step::Reboot, Step::Verify, Step::Load, Step::Boot] {
             if !(dry && step == Step::Boot) {
-                self.steps.push((step, Mark::Pending));
+                self.steps.push((Stage::Run(step), Mark::Pending));
             }
         }
+        if !dry {
+            for s in [Stage::Send, Stage::Install, Stage::Restart] {
+                self.steps.push((s, Mark::Pending));
+            }
+        }
+        if dry {
+            self.start_engine(ctx, board);
+            return;
+        }
+        let Some(plan) = self.plan() else {
+            self.fail(format!("This app has no fpvOS for the {}.", board.label()));
+            return;
+        };
+        self.enter_stage(Stage::Download);
+        let (tx, rx) = mpsc::channel();
+        self.jobs = Some(rx);
+        let cancel = self.cancel.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = |u: install::Update| {
+                let _ = tx.send(Job::Up(u));
+                ctx.request_repaint();
+            };
+            let result = install::firmware(&plan, &report, &cancel);
+            let _ = tx.send(Job::Firmware(result));
+            ctx.request_repaint();
+        });
+    }
 
+    /// The engine: the unit restarted into its bootloader, which is checked,
+    /// and fpvOS's installer loaded into its memory and started.
+    fn start_engine(&mut self, ctx: &egui::Context, board: Board) {
+        let dry = self.dry_run;
+        let elevate = engine::needs_elevation();
+        if elevate {
+            self.enter_stage(Stage::Run(Step::Authorize));
+        }
         if elevate {
             // macOS: run an elevated worker and tail its status file.
-            let path = std::env::temp_dir().join(format!("fpvos-recovery-{}.log", std::process::id()));
+            let path = std::env::temp_dir().join(format!("fpvos-flasher-companion-{}.log", std::process::id()));
             let _ = std::fs::File::create(&path); // truncate / create as the user
             match std::fs::File::open(&path) {
                 Ok(file) => self.source = RunSource::File { file, buf: String::new() },
@@ -458,8 +614,8 @@ impl RecoveryApp {
                 let script = format!(
                     "do shell script {} with prompt {} with administrator privileges",
                     asq(&inner),
-                    asq("fpvOS Recovery needs your password to reach your unit over USB. \
-                         Only the unit's memory is used; nothing is installed on this Mac.")
+                    asq("fpvOS Flasher Companion needs your password to reach your unit over USB. \
+                         Nothing is installed on this Mac.")
                 );
                 let out = std::process::Command::new("osascript").arg("-e").arg(&script).output();
                 let (ok, err) = match &out {
@@ -500,14 +656,37 @@ impl RecoveryApp {
         }
     }
 
-    /// A step begins: the ones before it are done. A step not in the list yet
+
+    /// The install, once the installer runs: update mode, send, install,
+    /// restart on fpvOS, checked.
+    fn start_install(&mut self, ctx: &egui::Context) {
+        let (Some(plan), Some(bundle)) = (self.plan(), self.bundle.clone()) else {
+            self.fail("The firmware went missing before the install.".into());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.jobs = Some(rx);
+        let cancel = self.cancel.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = |u: install::Update| {
+                let _ = tx.send(Job::Up(u));
+                ctx.request_repaint();
+            };
+            let result = install::install(&plan, &bundle, &report, &cancel);
+            let _ = tx.send(Job::Installed(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A stage begins: the ones before it are done. One not in the list yet
     /// (the Windows driver) goes in right after the one that was running.
-    fn enter_step(&mut self, step: Step) {
-        if !self.steps.iter().any(|(s, _)| *s == step) {
+    fn enter_stage(&mut self, stage: Stage) {
+        if !self.steps.iter().any(|(s, _)| *s == stage) {
             let at = self.steps.iter().position(|(_, m)| *m == Mark::Active).map(|i| i + 1).unwrap_or(self.steps.len());
-            self.steps.insert(at, (step, Mark::Pending));
+            self.steps.insert(at, (stage, Mark::Pending));
         }
-        let idx = self.steps.iter().position(|(s, _)| *s == step).unwrap_or(0);
+        let idx = self.steps.iter().position(|(s, _)| *s == stage).unwrap_or(0);
         for (i, (_, mark)) in self.steps.iter_mut().enumerate() {
             *mark = if i < idx {
                 Mark::Done
@@ -517,6 +696,9 @@ impl RecoveryApp {
                 Mark::Pending
             };
         }
+        self.progress = None;
+        self.detail.clear();
+        self.stage_start = Some(Instant::now());
     }
 
     fn fail(&mut self, message: String) {
@@ -530,6 +712,56 @@ impl RecoveryApp {
         // what to send when asking for help, in view
         self.show_log = true;
         self.progress = None;
+        self.jobs = None;
+    }
+
+    fn apply_job(&mut self, job: Job) {
+        match job {
+            Job::Up(install::Update::Step(step)) => {
+                let stage = match step {
+                    install::Step::Download => Stage::Download,
+                    // waiting for the installer to answer: still starting it
+                    install::Step::Connect => Stage::Run(Step::Boot),
+                    install::Step::Send => Stage::Send,
+                    install::Step::Install => Stage::Install,
+                    install::Step::Restart => Stage::Restart,
+                };
+                if matches!(stage, Stage::Install | Stage::Restart) {
+                    self.wrote = true;
+                }
+                if !self.steps.iter().any(|(s, m)| *s == stage && *m == Mark::Active) {
+                    self.enter_stage(stage);
+                }
+            }
+            Job::Up(install::Update::Progress(frac, text)) => {
+                self.progress = frac;
+                self.detail = text;
+            }
+            Job::Up(install::Update::Log(s)) => self.note(s),
+            Job::Firmware(Ok(bundle)) => {
+                self.note(format!("firmware ready: fpvOS {}", bundle.label));
+                self.bundle = Some(Arc::new(bundle));
+                self.jobs = None;
+                if let (Some(ctx), Some(board)) = (self.ctx.clone(), self.run_board) {
+                    self.start_engine(&ctx, board);
+                }
+            }
+            Job::Firmware(Err(e)) | Job::Installed(Err(e)) => {
+                self.fail(e);
+                self.save_log();
+            }
+            Job::Installed(Ok(s)) => {
+                for (_, mark) in self.steps.iter_mut() {
+                    *mark = Mark::Done;
+                }
+                self.note(format!("Installed: {s}"));
+                self.done_message = Some(s);
+                self.phase = Phase::Done { dry_run: false };
+                self.progress = None;
+                self.jobs = None;
+                self.save_log();
+            }
+        }
     }
 
     /// A log line, with how long into the run it came.
@@ -544,7 +776,7 @@ impl RecoveryApp {
     /// temporary folder), to send with a question or a bug report.
     fn save_log(&mut self) {
         let dir = home_downloads().unwrap_or_else(std::env::temp_dir);
-        let path = dir.join(format!("fpvOS-Recovery-{}.log", utc_now().replace([':', '-'], "").replace(' ', "-")));
+        let path = dir.join(format!("fpvOS-Flasher-Companion-{}.log", utc_now().replace([':', '-'], "").replace(' ', "-")));
         match std::fs::write(&path, self.log.join("\n") + "\n") {
             Ok(()) => {
                 self.note(format!("Log saved to {}", path.display()));
@@ -557,7 +789,7 @@ impl RecoveryApp {
     fn apply(&mut self, u: Update, finished: &mut bool) {
         match u {
             Update::Status(s) => self.note(s),
-            Update::Step(step) => self.enter_step(step),
+            Update::Step(step) => self.enter_stage(Stage::Run(step)),
             Update::Progress { done, total, .. } => {
                 self.progress = Some(done as f32 / total.max(1) as f32);
                 let (t0, d0) = *self.load_start.get_or_insert((Instant::now(), done));
@@ -571,15 +803,24 @@ impl RecoveryApp {
                 self.note(format!("The bootloader is bound to {driver}, not WinUSB."));
                 self.winusb = Some(driver);
             }
-            Update::Finished { dry_run } => {
+            Update::Finished { dry_run: true } => {
                 for (_, mark) in self.steps.iter_mut() {
                     *mark = Mark::Done;
                 }
-                self.phase = Phase::Done { dry_run };
+                self.phase = Phase::Done { dry_run: true };
                 self.progress = None;
                 self.note("Finished.".into());
                 self.save_log();
                 *finished = true;
+            }
+            Update::Finished { dry_run: false } => {
+                // the installer runs: on with the install
+                self.note("the fpvOS installer started".into());
+                self.progress = None;
+                *finished = true;
+                if let Some(ctx) = self.ctx.clone() {
+                    self.start_install(&ctx);
+                }
             }
             Update::Failed(e) => {
                 self.fail(e);
@@ -601,8 +842,32 @@ impl RecoveryApp {
                 // one plugged in (or the same one in another state) is asked anew.
                 if d != self.detected {
                     self.board_pick = None;
+                    self.probe = Probe::None;
                 }
                 self.detected = d;
+            }
+        }
+        // A unit on fpvOS's USB id is asked once what it is - never while
+        // this app's own install talks to it.
+        if let Probe::Asking(rx) = &self.probe {
+            if let Ok(r) = rx.try_recv() {
+                match &r {
+                    Ok(u) => self.note(format!("the unit on fpvOS's USB id: {u:?}")),
+                    Err(e) => self.note(format!("could not ask the unit on fpvOS's USB id: {e}")),
+                }
+                self.probe = Probe::Known(r);
+            }
+        }
+        if matches!(self.phase, Phase::Idle) && self.detected == Detected::Fpvos && matches!(self.probe, Probe::None) {
+            if let Some(ctx) = self.ctx.clone() {
+                let (tx, rx) = mpsc::channel();
+                self.probe = Probe::Asking(rx);
+                std::thread::spawn(move || {
+                    // the unit may still be starting: give it a moment
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = tx.send(install::probe());
+                    ctx.request_repaint();
+                });
             }
         }
         let mut updates: Vec<Update> = Vec::new();
@@ -629,6 +894,15 @@ impl RecoveryApp {
         for u in updates {
             self.apply(u, &mut finished);
         }
+        let mut jobs = Vec::new();
+        if let Some(rx) = &self.jobs {
+            while let Ok(j) = rx.try_recv() {
+                jobs.push(j);
+            }
+        }
+        for j in jobs {
+            self.apply_job(j);
+        }
         if finished {
             self.source = RunSource::None;
         }
@@ -641,14 +915,14 @@ impl RecoveryApp {
             // a pick made for one state never carries to the other
             Detected::StockOneOf(list) => self.board_pick.filter(|b| list.contains(b)),
             Detected::Bootloader => self.board_pick,
-            Detected::None => None,
+            Detected::None | Detected::Fpvos => None,
         }
     }
 }
 
-const CANCELLED: &str = "Recovery needs your Mac password to reach the unit over USB. Start again when you're ready.";
+const CANCELLED: &str = "The app needs your Mac password to reach the unit over USB. Start again when you're ready.";
 
-impl eframe::App for RecoveryApp {
+impl eframe::App for FlasherCompanionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(s) = &mut self.shot {
             s.tick(ctx);
@@ -658,6 +932,9 @@ impl eframe::App for RecoveryApp {
             self.started_detect = true;
         }
         self.drain();
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
         if matches!(self.phase, Phase::Running) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -695,7 +972,7 @@ impl eframe::App for RecoveryApp {
 
 // ---- Layout -------------------------------------------------------------------
 
-impl RecoveryApp {
+impl FlasherCompanionApp {
     fn content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.header(ui);
         ui.add_space(26.0);
@@ -742,7 +1019,7 @@ impl RecoveryApp {
             brand.append("OS", 0.0, f(ACCENT));
             ui.label(brand);
             ui.add_space(4.0);
-            ui.label(caps("Recovery", 12.5, QUIET));
+            ui.label(caps("Flasher companion", 12.5, QUIET));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(body(format!("v{VERSION}"), 12.5, FAINT));
                 if self.dry_run {
@@ -759,35 +1036,70 @@ impl RecoveryApp {
             Phase::Idle => match self.detected {
                 Detected::None => (
                     "Connect your unit",
-                    "Plug a Skyzone SteadyDigital or a BETAFPV P1 (Air, goggles or Nano VRX) running its stock firmware into this computer over USB.",
+                    "Plug in a Skyzone SteadyDigital, or a BETAFPV P1 Air, VR04 goggles or P1 HD VRX, running its stock firmware and with its power connected.",
                 ),
                 Detected::StockOneOf(_) => (
                     "Which P1 is this?",
-                    "This P1 on its stock firmware didn't say whether it is the air unit or a ground unit. Choose it below: each has its own recovery, and nothing checks the choice for you.",
+                    "This P1 on its stock firmware didn't say whether it is the air unit or a ground unit. Choose it below: each has its own fpvOS, and nothing checks the choice for you.",
                 ),
                 Detected::Stock(_) => (
-                    "Ready to start recovery",
-                    "The app restarts the unit and loads fpvOS recovery into its memory. You then install fpvOS from the fpvOS flasher.",
+                    "Ready to install fpvOS",
+                    "The app downloads the newest fpvOS for your unit, then installs it over USB. Stock stays on the other bank, so you can go back to it.",
                 ),
                 Detected::Bootloader => (
                     "Which unit is this?",
-                    "The unit is already in its bootloader, which doesn't say what it is. Choose it below.",
+                    "The unit is in its bootloader, which doesn't say what it is. Choose it below.",
                 ),
+                Detected::Fpvos => match &self.probe {
+                    Probe::None | Probe::Asking(_) => (
+                        "Checking the unit",
+                        "It runs fpvOS, or fpvOS's installer from an earlier attempt: the app is asking which.",
+                    ),
+                    Probe::Known(Ok(install::FpvosUnit::Installed { .. })) => (
+                        "This unit already runs fpvOS",
+                        "Update it, or switch it back to stock, with the fpvOS web flasher.",
+                    ),
+                    Probe::Known(Ok(install::FpvosUnit::InstallerInMemory { .. })) => (
+                        "Unplug the unit first",
+                        "It is still running fpvOS's installer from an earlier attempt, in its memory. Unplug it and its power for a few seconds: it starts its stock firmware again, and you can install fpvOS from here.",
+                    ),
+                    Probe::Known(Err(_)) => (
+                        "This unit runs fpvOS, or an earlier installer",
+                        "If an install didn't finish, unplug it and its power for a few seconds, then install from here. If it runs fpvOS, update it with the fpvOS web flasher.",
+                    ),
+                },
             },
-            Phase::Running => ("Starting recovery mode", "Keep the unit plugged in until this finishes."),
-            Phase::Done { dry_run: false } => (
-                "Your unit is in recovery mode",
-                "Go back to the fpvOS flasher in your browser and connect to the unit to install fpvOS.",
-            ),
+            Phase::Running => ("Installing fpvOS", "Keep the unit plugged in and powered until this finishes."),
+            Phase::Done { dry_run: false } => ("fpvOS is installed", "Your unit restarted on fpvOS. You can unplug it."),
             Phase::Done { dry_run: true } => (
                 "Dry run complete",
-                "The bootloader was checked and recovery was loaded and verified in memory, but not started. Unplug the unit to return it to stock.",
+                "The bootloader was checked, and the installer loaded and verified in memory but not started. Unplug the unit to return it to stock.",
+            ),
+            Phase::Failed(_) if self.wrote => (
+                "The install stopped",
+                "Keep the unit powered, and send the log below when you ask for help. Stock is still on the other bank.",
             ),
             Phase::Failed(_) => (
-                "Recovery didn't start",
-                "Nothing was written to the unit. Unplug it, plug it back in, and try again.",
+                "fpvOS wasn't installed",
+                "Nothing was written to the unit. Unplug it and its power, plug it back in, and try again.",
             ),
         }
+    }
+
+    /// The P1 ground unit's choice of screen: its fpvOS differs by unit.
+    fn unit_choice(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = install::target(Board::P1Gnd.id()) else { return };
+        ui.add_space(14.0);
+        ui.label(body("Which one is it? Each has its own fpvOS: the wrong one leaves it with no picture.", 14.0, TEXT));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for u in target.units {
+                let look = if self.unit_pick.map(|p| p.id) == Some(u.id) { Look::Solid } else { Look::Outline };
+                if button(ui, u.name, look, true, None) {
+                    self.unit_pick = Some(u);
+                }
+            }
+        });
     }
 
     fn panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -800,24 +1112,37 @@ impl RecoveryApp {
             (Phase::Idle, Detected::None) => state_word(ui, "Searching", DATA, true),
             (Phase::Idle, Detected::Stock(_) | Detected::StockOneOf(_)) => state_word(ui, "Stock firmware", ACCENT, false),
             (Phase::Idle, Detected::Bootloader) => state_word(ui, "Bootloader", DATA, false),
-            (Phase::Running, _) => state_word(ui, "Working", DATA, true),
-            (Phase::Done { dry_run: false }, _) => state_word(ui, "Recovery mode", ACCENT, false),
+            (Phase::Idle, Detected::Fpvos) => match &self.probe {
+                Probe::None | Probe::Asking(_) => state_word(ui, "Checking", DATA, true),
+                Probe::Known(Ok(install::FpvosUnit::Installed { .. })) => state_word(ui, "fpvOS", ACCENT, false),
+                Probe::Known(Ok(install::FpvosUnit::InstallerInMemory { .. })) => state_word(ui, "Installer in memory", WARN, false),
+                Probe::Known(Err(_)) => state_word(ui, "fpvOS or its installer", QUIET, false),
+            },
+            (Phase::Running, _) => state_word(ui, "Installing", DATA, true),
+            (Phase::Done { dry_run: false }, _) => state_word(ui, "fpvOS installed", ACCENT, false),
             (Phase::Done { dry_run: true }, _) => state_word(ui, "Dry run done", ACCENT, false),
             (Phase::Failed(_), _) => state_word(ui, "Stopped", ERROR, false),
         }
         ui.add_space(2.0);
         // A stock P1 is named once the user has said which it is.
         let shown = shown.or(match (&self.phase, self.detected) {
-            (Phase::Idle, Detected::StockOneOf(_)) => self.ready_board(),
+            (Phase::Idle, Detected::StockOneOf(_) | Detected::Bootloader) => self.ready_board(),
             _ => None,
         });
         let name = match (shown, &self.phase, self.detected) {
+            (Some(Board::P1Gnd), _, _) if self.unit_pick.is_some() => self.unit_pick.map(|u| u.name).unwrap_or(""),
             (Some(b), _, _) => b.label(),
             (None, Phase::Idle, Detected::StockOneOf(_)) => "BETAFPV P1",
             (None, Phase::Idle, Detected::Bootloader) => "Unknown unit",
+            (None, Phase::Idle, Detected::Fpvos) => match &self.probe {
+                Probe::Known(Ok(install::FpvosUnit::Installed { hardware, .. }))
+                | Probe::Known(Ok(install::FpvosUnit::InstallerInMemory { hardware })) => hardware_name(hardware),
+                _ => "A unit on fpvOS",
+            },
             _ => "No unit connected",
         };
-        ui.label(strong(name, 21.0, if shown.is_some() { TEXT } else { QUIET }));
+        let known = shown.is_some() || matches!((&self.phase, &self.probe), (Phase::Idle, Probe::Known(Ok(_))));
+        ui.label(strong(name, 21.0, if known { TEXT } else { QUIET }));
 
         let choices: &[Board] = match self.detected {
             Detected::Bootloader => &Board::ALL,
@@ -835,30 +1160,46 @@ impl RecoveryApp {
                 }
             });
         }
+        if matches!(self.phase, Phase::Idle) && self.ready_board() == Some(Board::P1Gnd) {
+            self.unit_choice(ui);
+        }
 
-        // The steps while a run is going or has stopped; once it succeeds the
-        // state word says it all.
+        // The stages while it runs or has stopped; once done the state says it.
         if !self.steps.is_empty() && matches!(self.phase, Phase::Running | Phase::Failed(_)) {
             ui.add_space(16.0);
             hline(ui);
             ui.add_space(14.0);
-            let progress = self.progress;
-            let eta = self.eta;
-            let winusb = self.winusb.clone();
-            for (step, mark) in self.steps.clone() {
-                step_row(ui, mark, step_label(step), |ui| {
-                    if let Some(detail) = step_detail(step) {
-                        ui.label(body(detail, 13.5, QUIET));
+            let (progress, eta, winusb, detail) = (self.progress, self.eta, self.winusb.clone(), self.detail.clone());
+            let since = self.stage_start.unwrap_or_else(Instant::now);
+            for (stage, mark) in self.steps.clone() {
+                step_row(ui, mark, stage_label(stage), |ui| {
+                    if let Some(d) = stage_detail(stage) {
+                        ui.label(body(d, 13.5, QUIET));
                     }
-                    if step == Step::Load {
+                    // Where the unit says nothing of its progress (the P1
+                    // installer goes from 0 to done), show that it goes on.
+                    let unknown = matches!(stage, Stage::Run(Step::Boot) | Stage::Install | Stage::Restart)
+                        && progress.map(|f| f <= 0.0).unwrap_or(true);
+                    if unknown {
+                        ui.add_space(2.0);
+                        activity_bar(ui, since);
+                        let what = if detail.is_empty() { String::new() } else { format!("{detail}  ·  ") };
+                        ui.label(body(format!("{what}{}", fmt_elapsed(since)), 13.0, QUIET));
+                        return;
+                    }
+                    if let Some(frac) = progress {
+                        ui.add_space(2.0);
+                        progress_bar(ui, frac);
+                    }
+                    if stage == Stage::Run(Step::Load) {
                         if let Some(frac) = progress {
-                            ui.add_space(2.0);
-                            progress_bar(ui, frac);
                             let left = eta.map(fmt_eta).unwrap_or_else(|| "estimating time left".into());
                             ui.label(body(format!("{:.0}%  ·  {left}", frac * 100.0), 13.0, QUIET));
                         }
+                    } else if !detail.is_empty() {
+                        ui.label(body(&detail, 13.0, QUIET));
                     }
-                    if step == Step::Driver {
+                    if stage == Stage::Run(Step::Driver) {
                         if let Some(driver) = &winusb {
                             zadig(ui, driver);
                         }
@@ -877,24 +1218,60 @@ impl RecoveryApp {
         }
 
         // The one action that matters now.
-        if matches!(self.phase, Phase::Running) {
-            return;
-        }
-        ui.add_space(20.0);
         let full = Some(ui.available_width());
         match &self.phase {
+            Phase::Running => {
+                // Cancel while nothing touches the unit yet (the download),
+                // or before the unit starts writing.
+                let cancellable = self.steps.iter().any(|(s, m)| matches!(s, Stage::Download | Stage::Send) && *m == Mark::Active);
+                if cancellable {
+                    ui.add_space(10.0);
+                    if link(ui, "Cancel", QUIET) {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             Phase::Idle => {
+                ui.add_space(20.0);
+                if self.detected == Detected::Fpvos {
+                    match &self.probe {
+                        Probe::Known(Ok(install::FpvosUnit::InstallerInMemory { .. })) => {
+                            ui.label(body("Once it is back on stock, this window shows it and Install fpvOS.", 13.5, QUIET));
+                        }
+                        Probe::Known(Ok(install::FpvosUnit::Installed { version, .. })) => {
+                            if !version.is_empty() && version != "development" {
+                                ui.label(body(format!("It runs fpvOS {version}."), 13.5, QUIET));
+                                ui.add_space(10.0);
+                            }
+                            if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
+                                engine::open_url(FLASHER_URL);
+                            }
+                        }
+                        Probe::Known(Err(e)) => {
+                            let e = e.clone();
+                            if button(ui, "Open the fpvOS web flasher", Look::Outline, true, full) {
+                                engine::open_url(FLASHER_URL);
+                            }
+                            ui.add_space(6.0);
+                            ui.label(body(format!("The app could not ask it: {e}"), 12.5, QUIET));
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let board = self.ready_board();
-                if button(ui, "Start recovery", Look::Solid, board.is_some(), full) {
+                let ready = board.is_some() && (board != Some(Board::P1Gnd) || self.unit_pick.is_some());
+                if button(ui, "Install fpvOS", Look::Solid, ready, full) {
                     if let Some(b) = board {
-                        self.start_run(ctx, b);
+                        self.start(ctx, b);
                     }
                 }
                 let hint = match self.detected {
                     Detected::Bootloader | Detected::StockOneOf(_) if board.is_none() => Some("Choose the unit above to continue."),
+                    _ if board == Some(Board::P1Gnd) && self.unit_pick.is_none() => Some("Choose which one it is above to continue."),
                     Detected::None => None,
                     _ if cfg!(target_os = "macos") => {
-                        Some("macOS asks for your password next: it lets the app reach the unit over USB.")
+                        Some("macOS asks for your password on the way: it lets the app reach the unit over USB.")
                     }
                     _ if cfg!(target_os = "windows") => {
                         Some("The first time, Windows asks to install a USB driver for the unit.")
@@ -906,22 +1283,31 @@ impl RecoveryApp {
                     ui.label(body(hint, 13.5, QUIET));
                 }
             }
-            Phase::Running => {}
             Phase::Done { dry_run: false } => {
-                if button(ui, "Open the fpvOS flasher", Look::Solid, true, full) {
+                ui.add_space(8.0);
+                let message = self.done_message.clone().unwrap_or_default();
+                note_box(ui, ACCENT, |ui| {
+                    ui.label(body(&message, 14.0, TEXT));
+                    ui.add_space(4.0);
+                    ui.label(body("For future updates, use the fpvOS web flasher.", 14.0, TEXT));
+                });
+                ui.add_space(16.0);
+                if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
                     engine::open_url(FLASHER_URL);
                 }
                 ui.add_space(8.0);
-                if link(ui, "Recover another unit", QUIET) {
+                if link(ui, "Install on another unit", QUIET) {
                     self.reset();
                 }
             }
             Phase::Done { dry_run: true } => {
+                ui.add_space(20.0);
                 if button(ui, "Done", Look::Outline, true, full) {
                     self.reset();
                 }
             }
             Phase::Failed(_) => {
+                ui.add_space(20.0);
                 if button(ui, "Try again", Look::Solid, true, full) {
                     self.reset();
                 }
@@ -938,7 +1324,17 @@ impl RecoveryApp {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
-        ui.label(body("Only the unit's memory is used: unplug it at any time to return it to stock.", 13.0, QUIET));
+        let note = match &self.phase {
+            Phase::Idle if self.detected == Detected::Fpvos => None,
+            Phase::Running if self.wrote => {
+                Some("Keep the unit plugged in and powered: fpvOS goes on the bank stock is not on, so stock stays on the other one.")
+            }
+            Phase::Done { dry_run: false } => Some("fpvOS is on one bank and stock on the other: the web flasher switches between them."),
+            _ => Some("Until the install begins, only the unit's memory is used: unplug it to return it to stock."),
+        };
+        if let Some(note) = note {
+            ui.label(body(note, 13.0, QUIET));
+        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let label = if self.show_log { "Hide details" } else { "Show details" };
@@ -1006,7 +1402,7 @@ fn zadig(ui: &mut egui::Ui, driver: &str) {
 
 // ---- Design previews ----------------------------------------------------------
 
-impl RecoveryApp {
+impl FlasherCompanionApp {
     /// `--demo STATE`: a screen with made-up data, for checking the design
     /// without hardware. No detection or USB runs.
     fn demo(&mut self, which: &str) -> Result<(), String> {
@@ -1014,73 +1410,116 @@ impl RecoveryApp {
         use Step::*;
         self.demo = true;
         let log: Vec<String> = [
-            "BETAFPV P1 Air recovery ready: kernel 5325568 bytes.",
-            "Rebooting into the bootloader via /dev/cu.usbmodem1101…",
+            "firmware: fpvOS 2026.11.beta1 from https://gehee.github.io/fpvOS_flasher/preview/firmware/2026.11.beta1/fpvos-p1-gnd/vrx/fpvos.fwu",
+            "firmware: checked, fpvOS 2026.11.beta1",
+            "Rebooting into the bootloader via COM15…",
             "Waiting for the Artosyn USB download gadget…",
             "Bootloader detected — USB high speed.",
-            "Verifying the bootloader…",
-            "Bootloader verified (4 fingerprints + dispatch table).",
-            "Loading device tree into RAM (0.0 MiB)…",
-            "device tree: verified on-device (CRC32 1c0ffee5).",
-            "Loading recovery initrd into RAM (2.9 MiB)…",
+            "Bootloader verified: the stock 2.x one (4 fingerprints + dispatch table).",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        let vrx = install::target("p1-gnd").and_then(|t| t.unit("vrx"));
+        let all = |marks: &[Mark]| -> Vec<(Stage, Mark)> {
+            [Stage::Download, Stage::Run(Authorize), Stage::Run(Reboot), Stage::Run(Verify), Stage::Run(Load),
+             Stage::Run(Boot), Stage::Send, Stage::Install, Stage::Restart]
+                .into_iter()
+                .zip(marks.iter().copied())
+                .collect()
+        };
         match which {
             "idle" => {}
-            "found" => self.detected = Detected::Stock(Board::P1Air),
+            "found" => self.detected = Detected::Stock(Board::SteadyDigital),
             "bootloader" => self.detected = Detected::Bootloader,
             "stock-p1" => self.detected = Detected::StockOneOf(&Board::STOCK_P1),
-            "stock-p1-gnd" => self.detected = Detected::Stock(Board::P1Gnd),
+            "stock-p1-gnd" => {
+                self.detected = Detected::Stock(Board::P1Gnd);
+                self.unit_pick = vrx;
+            }
+            "fpvos" => {
+                self.detected = Detected::Fpvos;
+                self.probe = Probe::Known(Ok(install::FpvosUnit::Installed { hardware: "P1_SKY".into(), version: "2026.11.beta1".into() }));
+            }
+            "fpvos-leftover" => {
+                self.detected = Detected::Fpvos;
+                self.probe = Probe::Known(Ok(install::FpvosUnit::InstallerInMemory { hardware: "P1_GND".into() }));
+            }
             "cancelled" => {
                 self.detected = Detected::Stock(Board::SteadyDigital);
                 self.notice = Some(CANCELLED.into());
             }
-            "auth" => {
+            "install-wait" => {
                 self.phase = Phase::Running;
                 self.run_board = Some(Board::P1Air);
-                self.steps =
-                    vec![(Authorize, Active), (Reboot, Pending), (Verify, Pending), (Load, Pending), (Boot, Pending)];
+                self.wrote = true;
+                self.steps = all(&[Done, Done, Done, Done, Done, Done, Done, Active, Pending]);
+                self.progress = Some(0.0);
+                self.detail = "verifying and installing".into();
+                self.stage_start = Instant::now().checked_sub(Duration::from_secs(12));
             }
-            "loading" => {
+            "auth" | "loading" | "installing" => {
                 self.phase = Phase::Running;
-                self.run_board = Some(Board::P1Air);
-                self.steps = vec![(Authorize, Done), (Reboot, Done), (Verify, Done), (Load, Active), (Boot, Pending)];
-                self.progress = Some(0.54);
-                self.eta = Some(41.0);
+                self.run_board = Some(Board::P1Gnd);
+                self.unit_pick = vrx;
                 self.log = log;
-                self.show_log = true;
+                if which == "auth" {
+                    self.steps = all(&[Done, Active, Pending, Pending, Pending, Pending, Pending, Pending, Pending]);
+                } else if which == "loading" {
+                    self.steps = all(&[Done, Done, Done, Done, Active, Pending, Pending, Pending, Pending]);
+                    self.progress = Some(0.54);
+                    self.eta = Some(41.0);
+                    self.show_log = true;
+                } else {
+                    self.steps = all(&[Done, Done, Done, Done, Done, Done, Active, Pending, Pending]);
+                    self.progress = Some(0.42);
+                    self.detail = "8.9 of 21.1 MB".into();
+                }
             }
             "driver" => {
                 self.phase = Phase::Running;
                 self.run_board = Some(Board::SteadyDigital);
-                self.steps =
-                    vec![(Reboot, Done), (Driver, Active), (Verify, Pending), (Load, Pending), (Boot, Pending)];
+                self.steps = vec![
+                    (Stage::Download, Done),
+                    (Stage::Run(Reboot), Done),
+                    (Stage::Run(Driver), Active),
+                    (Stage::Run(Verify), Pending),
+                    (Stage::Run(Load), Pending),
+                    (Stage::Run(Boot), Pending),
+                    (Stage::Send, Pending),
+                    (Stage::Install, Pending),
+                    (Stage::Restart, Pending),
+                ];
                 self.winusb = Some("HidUsb".into());
             }
             "done" => {
                 self.phase = Phase::Done { dry_run: false };
-                self.run_board = Some(Board::P1Air);
-                self.steps = vec![(Authorize, Done), (Reboot, Done), (Verify, Done), (Load, Done), (Boot, Done)];
+                self.run_board = Some(Board::P1Gnd);
+                self.unit_pick = vrx;
+                self.done_message =
+                    Some("fpvOS 2026.11.beta1 is installed on your P1 HD VRX (Standard or Nano), and it restarted on it.".into());
             }
             "dry" => {
                 self.dry_run = true;
                 self.phase = Phase::Done { dry_run: true };
                 self.run_board = Some(Board::SteadyDigital);
-                self.steps = vec![(Authorize, Done), (Reboot, Done), (Verify, Done), (Load, Done)];
             }
-            "failed" => {
-                self.phase =
-                    Phase::Failed("The bootloader did not appear on USB within 30 seconds after the restart.".into());
-                self.run_board = Some(Board::P1Air);
-                self.steps =
-                    vec![(Authorize, Done), (Reboot, Failed), (Verify, Pending), (Load, Pending), (Boot, Pending)];
-                self.log = log[..3].to_vec();
+            "failed" | "failed-install" => {
+                self.run_board = Some(Board::P1Gnd);
+                self.unit_pick = vrx;
+                self.log = log;
                 self.show_log = true;
-                self.log_file = Some(std::path::PathBuf::from("C:\\Users\\pilot\\Downloads\\fpvOS-Recovery-20261127-050122.log"));
+                if which == "failed" {
+                    self.phase = Phase::Failed("The bootloader did not appear on USB within 30 seconds after the restart.".into());
+                    self.steps = all(&[Done, Done, Failed, Pending, Pending, Pending, Pending, Pending, Pending]);
+                } else {
+                    self.wrote = true;
+                    self.phase = Phase::Failed("fpvOS could not install the firmware (-1): installation failed; inspect bank selection".into());
+                    self.steps = all(&[Done, Done, Done, Done, Done, Done, Done, Failed, Pending]);
+                }
+                self.log_file = Some(std::path::PathBuf::from("C:\\Users\\pilot\\Downloads\\fpvOS-Flasher-Companion-20261127-050122.log"));
             }
-            other => return Err(format!("unknown demo state '{other}'")),
+            other => return Err(format!("unknown --demo state: {other}")),
         }
         Ok(())
     }
@@ -1093,14 +1532,14 @@ pub struct Options {
 }
 
 pub fn run(opts: Options) -> Result<(), String> {
-    let mut app = RecoveryApp::new(opts.dry_run, opts.screenshot.map(Shot::new));
+    let mut app = FlasherCompanionApp::new(opts.dry_run, opts.screenshot.map(Shot::new));
     if let Some(state) = &opts.demo {
         app.demo(state)?;
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([600.0, 720.0])
         .with_min_inner_size([440.0, 520.0])
-        .with_title("fpvOS Recovery")
+        .with_title("fpvOS Flasher Companion")
         // Dock / taskbar icon while running (the bundle and exe carry their own).
         .with_icon(
             eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icon.png")).expect("packaging/icon.png"),
@@ -1111,14 +1550,44 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
-        "fpvOS Recovery",
+        "fpvOS Flasher Companion",
         options,
         Box::new(move |cc| {
             setup(&cc.egui_ctx);
+            #[cfg(target_os = "windows")]
+            dark_title_bar(cc);
             Ok(Box::new(app))
         }),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Windows keeps its own title bar (the window buttons, snapping): painted the
+/// app's background and white text, so the window reads as the Mac one does,
+/// whose content runs under a transparent title bar. Windows 11 takes the
+/// colours; Windows 10 (1809 and later) takes the dark mode alone.
+#[cfg(target_os = "windows")]
+fn dark_title_bar(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const std::ffi::c_void, size: u32) -> i32;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    let Ok(handle) = cc.window_handle() else { return };
+    let RawWindowHandle::Win32(w) = handle.as_raw() else { return };
+    let hwnd = w.hwnd.get();
+    let colorref = |c: Color32| u32::from(c.r()) | u32::from(c.g()) << 8 | u32::from(c.b()) << 16;
+    let dark: i32 = 1;
+    let caption = colorref(GROUND);
+    let text = colorref(TEXT);
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&caption as *const u32).cast(), 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, (&text as *const u32).cast(), 4);
+    }
 }
 
 #[cfg(test)]

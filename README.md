@@ -1,23 +1,26 @@
-# fpvOS Recovery
+# fpvOS Flasher Companion
 
-A small native app (macOS and Windows) that puts an fpvOS-compatible device
-(Skyzone SteadyDigital, BETAFPV P1 Air, P1 goggles, P1 Nano VRX) into **fpvOS recovery mode**, so the fpvOS web flasher can take over and install over
-USB. It is the one desktop-specific step; everything after it is plain Web
-Serial and works on any OS. The window is styled like the web flasher and shows
-the connected compatible hardware live.
+A small native app (macOS and Windows) that installs **fpvOS** on stock units the
+fpvOS web flasher cannot reach from a browser on those systems: the Skyzone
+SteadyDigital, the BETAFPV P1 Air, the VR04 HD and HD Pro goggles and the P1 HD
+VRX (Standard or Nano). It downloads the newest fpvOS for the unit from the web
+flasher's own list, then installs it over USB. Later updates, and switching back
+to stock, go through the [fpvOS web flasher](https://gehee.github.io/fpvOS_flasher/),
+which works over Web Serial on any OS. The window is styled like the web flasher
+and shows the connected hardware live.
 
-It enters recovery through the stock Artosyn U-Boot **"USB download gadget" HID
-loader** — the same RAM recovery the browser tool uses on Linux. A native app is
-needed because neither macOS WebHID nor the Windows HID stack will deliver the
-loader's reports; the app talks to its interrupt endpoints directly over libusb.
-
-Everything it does lives in RAM. It never writes NAND/flash: a power cycle
-returns the unit to untouched stock at any point (up until the web flasher
-writes flash).
+To reach a stock unit it uses the stock Artosyn U-Boot **"USB download gadget"
+HID loader** (as the web flasher does on Linux): neither macOS WebHID nor the
+Windows HID stack delivers the loader's reports, so the app talks to its
+interrupt endpoints directly over libusb. It starts fpvOS's installer in the
+unit's memory; until the install begins, a power cycle returns the unit to
+untouched stock. The install writes the bank stock is not on, so stock stays on
+the other bank.
 
 ## What it does
 
-1. Reboots the unit from stock into the Artosyn `1d6b:0100` bootloader.
+1. Downloads and checks fpvOS for the unit (step 6), then reboots the unit from
+   stock into the Artosyn `1d6b:0100` bootloader.
 2. Claims that gadget over libusb and runs the loader's report-255 probe: for a
    P1 the 1.0.44 (`v1`) loader's first, the 2.x (`v2`) one's only if that gets
    no reply.
@@ -26,8 +29,23 @@ writes flash).
 4. Loads the recovery device tree, initrd and kernel into RAM and checksums each
    one **on the device** with U-Boot's `crc32`, showing progress and a live
    time-left estimate.
-5. Boots it into fpvOS recovery mode, then offers a button to open the web
-   flasher to finish over Web Serial.
+5. Starts it: fpvOS's installer (its updater, in RAM) comes up on USB.
+6. Installs fpvOS (`src/install.rs`): the firmware was fetched first, before
+   anything touched the unit: the web flasher's catalog (`firmware/catalog.json`
+   of the page this build points to: `/preview/` for a prerelease), the newest
+   release for the unit (P1 ground units: the one the user picked, VR04 goggles,
+   VR04 Pro or P1 HD VRX), downloaded with the system's `curl`, its size and MD5
+   checked, then the bundle itself as the web flasher checks it (header, CRC,
+   board, every component's SHA-256, the unit's device tree). The app finds the
+   installer's serial port by asking each candidate who it is, puts it in update
+   mode, sends the bundle, follows the install, restarts the unit and checks that
+   it reports the installed bundle's SHA-256. A refusal shows the unit's own
+   reason. A unit already on fpvOS is pointed to the web flasher.
+
+From a terminal: `--cli [--board <board>] [--unit <unit>] [--file <bundle.fwu>]`,
+or `--install-only --board <board> ...` for a unit whose installer already runs.
+`tools/install-e2e/` runs the install end to end against fpvOS's real updater
+(Linux).
 
 The recovery bundles (`assets/steadydigital-updater/browser-v1/`,
 `assets/p1-updater/browser-v1/`) and the Chakra Petch fonts (`fonts/`, OFL) are
@@ -42,10 +60,10 @@ and checked against their SHA-256 at startup. `tools/sync-bundles.sh
 ```sh
 brew install libusb
 ./build-macos.sh
-./target/release/fpvos-recovery
+./target/release/fpvos-flasher-companion
 ```
 
-Run the app and press **Start recovery**; macOS prompts for your administrator
+Run the app and press **Install fpvOS**; macOS prompts for your administrator
 password when it needs to claim USB (the window itself runs as you, and launches a short
 elevated helper). No `sudo` needed to open the app or to see the connected
 device. `--cli` runs the flow in the terminal instead (there, use `sudo`).
@@ -57,16 +75,16 @@ flag, so Gatekeeper never assesses the app) and opens it from a temporary
 folder:
 
 ```sh
-D=$(mktemp -d) && curl -fsSL 'https://github.com/gehee/fpvOS_recovery/releases/latest/download/fpvOS-Recovery-macOS.zip' -o "$D/app.zip" && ditto -xk "$D/app.zip" "$D" && open "$D/fpvOS Recovery.app"
+D=$(mktemp -d) && curl -fsSL 'https://github.com/gehee/fpvOS_flasher_companion/releases/latest/download/fpvOS-Flasher-Companion-macOS.zip' -o "$D/app.zip" && ditto -xk "$D/app.zip" "$D" && open "$D/fpvOS Flasher Companion.app"
 ```
 
-It relies on the zip keeping `fpvOS Recovery.app` at its top level (`ditto
+It relies on the zip keeping `fpvOS Flasher Companion.app` at its top level (`ditto
 --keepParent` in the workflow). Notarizing the app would make the plain
 download open just as cleanly.
 
 ## Windows
 
-The download is one self-contained `fpvOS Recovery.exe`: libusb is linked in
+The download is one self-contained `fpvOS Flasher Companion.exe`: libusb is linked in
 statically and the WinUSB helper is embedded, so it runs as is, even opened
 straight from the zip.
 
@@ -85,7 +103,7 @@ built by `windows/build-winusb-helper.sh`; the build embeds
 It talks to Windows through its own device APIs (SetupAPI for the devices and
 their drivers, the COM port directly for the reboot, ShellExecute for the one
 elevation): no PowerShell or command shell, which antivirus heuristics flag.
-The helper is written to `%LOCALAPPDATA%\fpvOS Recovery`, and both exes carry
+The helper is written to `%LOCALAPPDATA%\fpvOS Flasher Companion`, and both exes carry
 publisher details. Unsigned, a new build can still be flagged by machine-learning
 detections until it is signed or Microsoft clears it.
 
@@ -95,7 +113,7 @@ Build with the Rust MSVC toolchain and a static libusb
 ```powershell
 $env:LIBUSB_LIB_DIR = "C:\vcpkg\installed\x64-windows-static\lib"
 ./build-windows.ps1
-./target/release/fpvos-recovery.exe
+./target/release/fpvos-flasher-companion.exe
 ```
 
 The app needs no administrator rights; only the one-time driver install does.

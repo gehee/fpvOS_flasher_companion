@@ -105,6 +105,8 @@ extern "system" {
     fn BuildCommDCBW(def: *const u16, dcb: *mut u32) -> BOOL;
     fn SetCommState(file: HANDLE, dcb: *const u32) -> BOOL;
     fn WriteFile(file: HANDLE, buf: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> BOOL;
+    fn ReadFile(file: HANDLE, buf: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> BOOL;
+    fn SetCommTimeouts(file: HANDLE, timeouts: *const COMMTIMEOUTS) -> BOOL;
     fn FlushFileBuffers(file: HANDLE) -> BOOL;
     fn CloseHandle(h: HANDLE) -> BOOL;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
@@ -252,6 +254,122 @@ pub fn com_port(ids: &[&str]) -> Option<String> {
     found
 }
 
+/// Every present COM port whose instance id contains one of `ids`.
+pub fn com_ports(ids: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    devices(Some(&GUID_DEVCLASS_PORTS), |set, data, instance| {
+        if !ids.iter().any(|id| instance.contains(id)) {
+            return;
+        }
+        unsafe {
+            let key = SetupDiOpenDevRegKey(set, data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+            if key == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let name = wide("PortName");
+            let mut buf = [0u16; 64];
+            let mut len = (buf.len() * 2) as u32;
+            let mut kind = 0u32;
+            if RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, buf.as_mut_ptr() as *mut u8, &mut len) == 0
+                && kind == REG_SZ
+            {
+                found.push(from_wide(&buf));
+            }
+            RegCloseKey(key);
+        }
+    });
+    found
+}
+
+#[repr(C)]
+struct COMMTIMEOUTS {
+    read_interval: u32,
+    read_multiplier: u32,
+    read_constant: u32,
+    write_multiplier: u32,
+    write_constant: u32,
+}
+
+/// A COM port held open, read with a timeout (the fpvOS updater's serial link).
+pub struct ComPort {
+    h: HANDLE,
+    name: String,
+}
+
+// The handle is only used from the thread that owns the port.
+unsafe impl Send for ComPort {}
+
+impl ComPort {
+    pub fn open(name: &str) -> Result<ComPort, String> {
+        let path = wide(format!(r"\\.\{name}"));
+        unsafe {
+            let h = CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null_mut(), OPEN_EXISTING, 0, null_mut());
+            if h == INVALID_HANDLE_VALUE {
+                return Err(format!(
+                    "Could not open {name} (Windows error {}): close any other program or browser tab using it.",
+                    GetLastError()
+                ));
+            }
+            let mut dcb = [0u32; 7];
+            dcb[0] = 28;
+            let def = wide("baud=115200 parity=N data=8 stop=1");
+            if GetCommState(h, dcb.as_mut_ptr()) == 0
+                || BuildCommDCBW(def.as_ptr(), dcb.as_mut_ptr()) == 0
+                || SetCommState(h, dcb.as_ptr()) == 0
+            {
+                let e = GetLastError();
+                CloseHandle(h);
+                return Err(format!("Could not configure {name} (Windows error {e})."));
+            }
+            Ok(ComPort { h, name: name.to_string() })
+        }
+    }
+
+    /// Up to buf.len() bytes: what is there, or what arrives within `ms`.
+    pub fn read(&mut self, buf: &mut [u8], ms: u32) -> Result<usize, String> {
+        // MAXDWORD interval and multiplier: return as soon as anything is in,
+        // else after the constant.
+        let t = COMMTIMEOUTS {
+            read_interval: u32::MAX,
+            read_multiplier: u32::MAX,
+            read_constant: ms.max(1),
+            write_multiplier: 0,
+            write_constant: 10_000,
+        };
+        unsafe {
+            if SetCommTimeouts(self.h, &t) == 0 {
+                return Err(format!("{} went away (Windows error {}).", self.name, GetLastError()));
+            }
+            let mut got = 0u32;
+            if ReadFile(self.h, buf.as_mut_ptr(), buf.len() as u32, &mut got, null_mut()) == 0 {
+                return Err(format!("{} went away (Windows error {}).", self.name, GetLastError()));
+            }
+            Ok(got as usize)
+        }
+    }
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut off = 0;
+        while off < bytes.len() {
+            let mut written = 0u32;
+            let ok = unsafe { WriteFile(self.h, bytes[off..].as_ptr(), (bytes.len() - off) as u32, &mut written, null_mut()) };
+            if ok == 0 || written == 0 {
+                return Err(format!("Writing to {} failed (Windows error {}).", self.name, unsafe { GetLastError() }));
+            }
+            off += written as usize;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ComPort {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.h);
+        }
+    }
+}
+
 /// Write `bytes` to a COM port at 115200 8N1.
 pub fn write_serial(port: &str, bytes: &[u8]) -> Result<(), String> {
     let path = wide(format!(r"\\.\{port}"));
@@ -272,8 +390,16 @@ pub fn write_serial(port: &str, bytes: &[u8]) -> Result<(), String> {
             CloseHandle(h);
             return Err(format!("Could not configure {port} (error {e})."));
         }
+        // At most 3 s for the unit to take the bytes: a unit whose stock
+        // firmware never reads this port (the P1 AIO) would hold them forever.
+        let t = COMMTIMEOUTS { read_interval: 0, read_multiplier: 0, read_constant: 0, write_multiplier: 0, write_constant: 3000 };
+        SetCommTimeouts(h, &t);
         let mut written = 0u32;
         let ok = WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut()) != 0;
+        if !ok || (written as usize) < bytes.len() {
+            CloseHandle(h);
+            return Err(format!("The unit did not take the command on {port} within 3 s."));
+        }
         FlushFileBuffers(h);
         std::thread::sleep(std::time::Duration::from_millis(150));
         CloseHandle(h);

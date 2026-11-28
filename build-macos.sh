@@ -12,5 +12,5 @@ if [ ! -f /opt/homebrew/lib/libusb-1.0.dylib ] && [ ! -f /usr/local/lib/libusb-1
 fi
 
 cargo build --release
-echo "Built target/release/fpvos-recovery"
-echo "Run it with: sudo ./target/release/fpvos-recovery"
+echo "Built target/release/fpvos-flasher-companion"
+echo "Run it with: sudo ./target/release/fpvos-flasher-companion"

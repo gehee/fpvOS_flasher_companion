@@ -53,7 +53,7 @@ const P1_BOOT_ENV: [&str; 15] = [
 
 // Where the unit finishes its install after this tool puts it in recovery mode:
 // the flasher page that offered this build. A prerelease (a version with a
-// pre-release part, 0.5.0-alpha2: the tag `recovery-app-v0.5.0-alpha2`) is the
+// pre-release part, 0.5.0-alpha2: the tag `flasher-companion-v0.5.0-alpha2`) is the
 // preview page's app and sends the unit back to /preview/, which may support
 // boards the live page does not yet; a release goes to the live page.
 // FPVOS_FLASHER_URL at build time overrides both.
@@ -239,6 +239,8 @@ pub enum Detected {
     StockOneOf(&'static [Board]),
     /// A unit already in the Artosyn bootloader — board can't be told apart.
     Bootloader,
+    /// A unit already running fpvOS (or its installer): the web flasher's.
+    Fpvos,
 }
 
 /// Poll what compatible hardware is connected (non-intrusive).
@@ -284,7 +286,7 @@ pub fn consistent(board: Board, detected: Detected) -> bool {
     match detected {
         Detected::Stock(b) => b == board,
         Detected::StockOneOf(list) => list.contains(&board),
-        Detected::Bootloader | Detected::None => true,
+        Detected::Bootloader | Detected::None | Detected::Fpvos => true,
     }
 }
 
@@ -330,6 +332,9 @@ fn run_inner(dry_run: bool, board: Board, report: &Report) -> Result<(), String>
 
     report(Update::Step(Step::Reboot));
     let reboot_sent = platform::enter_loader(report)?;
+    if reboot_sent {
+        restart_taken(report)?;
+    }
     report(Update::Status("Waiting for the Artosyn USB download gadget…".into()));
     platform::wait_for_loader(&mut link, reboot_sent, report)?;
 
@@ -419,7 +424,7 @@ pub fn run_console(dry_run: bool, board: Board) -> bool {
         }
         Update::Failed(e) => eprintln!("\nERROR: {e}"),
     };
-    println!("fpvOS Recovery {}: {} → fpvOS recovery mode", env!("CARGO_PKG_VERSION"), board.label());
+    println!("fpvOS Flasher Companion {}: {} → the fpvOS installer, in memory", env!("CARGO_PKG_VERSION"), board.label());
     run_recovery(dry_run, board, &report)
 }
 
@@ -483,6 +488,25 @@ pub fn open_url(url: &str) {
 
 // ---- Platform: macOS -------------------------------------------------------
 
+/// After the restart command: a unit that takes it drops its stock serial port
+/// (or is already its bootloader) within seconds. One whose port stays never
+/// read the command: the P1 AIO's stock firmware runs no service on that port.
+const RESTART_NOT_TAKEN: &str = "The unit did not take the restart command: nothing in its stock firmware listened for it on its USB serial port. That is the case of the BETAFPV P1 AIO, which this app does not support (its stock firmware has no such service, and its flash is not the P1 Air's). For another unit, unplug it and its power, plug it back in, and try again.";
+
+fn restart_taken(report: &Report) -> Result<(), String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        if platform::loader_present() || !platform::stock_port_present() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= until {
+            report(Update::Status("The stock serial port is still there 12 s after the restart command.".into()));
+            return Err(RESTART_NOT_TAKEN.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{Board, Detected, Report, Update};
@@ -495,13 +519,15 @@ mod platform {
     const REBOOT_PACKET: [u8; 9] = [0xaa, 0x05, 0x00, 0x1d, 0x00, 0x00, 0xcc, 0xeb, 0xaa];
 
     pub fn detect() -> Detected {
-        let (p1, sd, boot) = crate::loader::present();
+        let (p1, sd, boot, fpvos) = crate::loader::present();
         if sd {
             Detected::Stock(Board::SteadyDigital)
         } else if let Some(classes) = p1 {
             super::stock_p1(&classes)
         } else if boot {
             Detected::Bootloader
+        } else if fpvos {
+            Detected::Fpvos
         } else {
             Detected::None
         }
@@ -553,6 +579,16 @@ mod platform {
             .map_err(|e| format!("Could not send the reboot command on {p}: {e}"))?;
         let _ = f.flush();
         Ok(())
+    }
+
+    /// The unit's stock serial port is still there.
+    pub fn stock_port_present() -> bool {
+        !usbmodem_ports().is_empty()
+    }
+
+    /// The bootloader (1d6b:0100) is on USB.
+    pub fn loader_present() -> bool {
+        crate::loader::present().2
     }
 
     pub fn enter_loader(report: &Report) -> Result<bool, String> {
@@ -610,6 +646,8 @@ mod platform {
             super::stock_p1(&win::interface_classes(&devices, STOCK_P1))
         } else if has(BOOTLOADER) {
             Detected::Bootloader
+        } else if has("VID_1D6B&PID_0104") {
+            Detected::Fpvos
         } else {
             Detected::None
         }
@@ -630,14 +668,28 @@ mod platform {
 
     // The reboot packet is the same for both boards: send it to whichever
     // stock serial port is present.
+    /// The unit's stock serial port is still there.
+    pub fn stock_port_present() -> bool {
+        win::com_port(&[STOCK_SD, STOCK_P1]).is_some()
+    }
+
+    /// The bootloader (1d6b:0100) is on USB.
+    pub fn loader_present() -> bool {
+        loader_driver().is_some()
+    }
+
     pub fn enter_loader(report: &Report) -> Result<bool, String> {
         let Some(port) = win::com_port(&[STOCK_SD, STOCK_P1]) else {
             report(Update::Status("No stock serial port found; assuming the unit is already in the bootloader.".into()));
             return Ok(false);
         };
         report(Update::Status(format!("Rebooting into the bootloader via {port}…")));
-        win::write_serial(&port, &REBOOT_PACKET)
-            .map_err(|e| format!("Could not reboot the unit into the bootloader: {e}"))?;
+        match win::write_serial(&port, &REBOOT_PACKET) {
+            Ok(()) => {}
+            // nothing on the unit read the port: the command was never taken
+            Err(e) if e.contains("did not take") => return Err(super::RESTART_NOT_TAKEN.into()),
+            Err(e) => return Err(format!("Could not reboot the unit into the bootloader: {e}")),
+        }
         Ok(true)
     }
 
@@ -648,7 +700,7 @@ mod platform {
     // The app's own folder under %LOCALAPPDATA% (not Temp), for the helper and
     // the driver files it prepares.
     fn app_dir() -> std::path::PathBuf {
-        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("fpvOS Recovery")
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("fpvOS Flasher Companion")
     }
 
     // The embedded helper, written fresh to a per-version file (never a stale
@@ -767,84 +819,20 @@ mod platform {
         let _ = Update::Status(String::new());
         Ok(false)
     }
+    pub fn stock_port_present() -> bool {
+        false
+    }
+
+    pub fn loader_present() -> bool {
+        false
+    }
+
     pub fn wait_for_loader(_link: &mut Loader, _reboot_sent: bool, _report: &Report) -> Result<(), String> {
         Err("unsupported platform".into())
     }
 }
 
-// ---- SHA-256 (no external crates) ------------------------------------------
-
-pub fn sha256(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h = [
-        0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (msg.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(chunk.try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut q] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = q.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            q = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (state, value) in h.iter_mut().zip([a, b, c, d, e, f, g, q]) {
-            *state = state.wrapping_add(value);
-        }
-    }
-    h.iter().map(|v| format!("{v:08x}")).collect()
-}
-
-// ---- CRC-32 (zlib/IEEE, matches U-Boot's `crc32`) --------------------------
-
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
-}
+pub use crate::hash::{crc32, sha256};
 
 #[cfg(test)]
 mod tests {
