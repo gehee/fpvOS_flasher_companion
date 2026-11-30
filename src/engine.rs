@@ -21,8 +21,8 @@ use crate::loader::{Layout, Loader, DTB_ADDR, INITRD_ADDR, KERNEL_ADDR, V1, V2};
 const SD_KERNEL: &[u8] = include_bytes!("../assets/steadydigital-updater/browser-v1/kernel.img");
 const SD_DTB: &[u8] = include_bytes!("../assets/steadydigital-updater/browser-v1/skyzone-steadydigital.dtb");
 const SD_INITRD: &[u8] = include_bytes!("../assets/steadydigital-updater/browser-v1/recovery-initrd.img");
-const SD_KERNEL_SHA: &str = "d27aa43cf3f981dc8b064db1a2226172615decb8d1d126b549ffacb43005a445";
-const SD_DTB_SHA: &str = "5f14a74844890ad7dbe2f0769cc8ed1d41c0f5f751623e07f76729dd945ef05b";
+const SD_KERNEL_SHA: &str = "ef7cd529f3d8a7b58faceaa11417e3b9901b3015c051406eaf949424cd44bac7";
+const SD_DTB_SHA: &str = "3f7fff2882a1454368cb4231a600fce023447300d21fca421e05ee4751e346e3";
 const SD_INITRD_SHA: &str = "70d994a5c110d6be877007f4a371f8c01a6c5bd0a252767c3cfbc37c3d2f1858";
 
 const P1_KERNEL: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/kernel.img");

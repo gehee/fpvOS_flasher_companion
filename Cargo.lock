@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "fpvos-flasher-companion"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "eframe",
  "embed-resource",
