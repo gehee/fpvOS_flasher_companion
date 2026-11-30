@@ -4,7 +4,7 @@
   "board": "p1-air",
   "board_id": 1345409867,
   "source": "https://github.com/gehee/fpvOS",
-  "source_commit": "55e29a35a255080d2418118bf998d6ef6cca86cf",
+  "source_commit": "0bda24ea0feab69147f625f57c7674aecd98182b",
   "build_config": "p1air_source_defconfig",
   "supported_stock_firmware": [
     "1.0.44.rel",
@@ -14,13 +14,13 @@
   ],
   "files": {
     "kernel.img": {
-      "size": 4188416,
-      "sha256": "a1bb626b045f799874f6bb98ba99755ae722c15cb3d2fc5c0a45d739bc2994c9",
+      "size": 4269312,
+      "sha256": "e297dd7bd3186f40328a61b7cb22b2bdd2b23989ae1364a3efa962b4bc8069d3",
       "address": 608174080
     },
     "betafpv-p1-air.dtb": {
-      "size": 10301,
-      "sha256": "03b4b724a4331886ec5b7e15d472104b0763d4af7b6db9ef88be5605f7e3574c",
+      "size": 10512,
+      "sha256": "3705ab92b1a93af1099ebabb5c45dfc7a7c6d0f011623b16962213b7ef6862d0",
       "address": 570949632
     },
     "recovery-initrd.img": {

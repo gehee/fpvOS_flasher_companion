@@ -28,8 +28,8 @@ const SD_INITRD_SHA: &str = "70d994a5c110d6be877007f4a371f8c01a6c5bd0a252767c3cf
 const P1_KERNEL: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/kernel.img");
 const P1_DTB: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/betafpv-p1-air.dtb");
 const P1_INITRD: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/recovery-initrd.img");
-const P1_KERNEL_SHA: &str = "a1bb626b045f799874f6bb98ba99755ae722c15cb3d2fc5c0a45d739bc2994c9";
-const P1_DTB_SHA: &str = "03b4b724a4331886ec5b7e15d472104b0763d4af7b6db9ef88be5605f7e3574c";
+const P1_KERNEL_SHA: &str = "e297dd7bd3186f40328a61b7cb22b2bdd2b23989ae1364a3efa962b4bc8069d3";
+const P1_DTB_SHA: &str = "3705ab92b1a93af1099ebabb5c45dfc7a7c6d0f011623b16962213b7ef6862d0";
 const P1_INITRD_SHA: &str = "46e3972df53c49ccb32cfe7806ea1920c083b83f2b99387ef4739c6804fa66df";
 
 // The P1 ground units: one recovery, its device tree for any of them.
