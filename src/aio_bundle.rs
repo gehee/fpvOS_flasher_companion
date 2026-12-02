@@ -34,6 +34,25 @@ const INSTALL_SH: &[u8] = include_bytes!("../assets/p1-aio-installer/install.sh"
 const GPT_TAIL: &[u8] = include_bytes!("../assets/p1-aio-installer/gpt-tail.bin");
 const PROC_MTD: &[u8] = include_bytes!("../assets/p1-aio-installer/proc-mtd.expected");
 const README: &[u8] = include_bytes!("../assets/p1-aio-installer/README.txt");
+
+/// Whether `b` holds a carriage return. The installer runs in stock's shell,
+/// which reads "set -eu\r" as an unknown option and stops; the partition table
+/// and README must match the build's byte for byte. A checkout that turned them
+/// into CRLF (Windows' git, without .gitattributes) fails the build here.
+const fn has_cr(b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\r' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+const _: () = assert!(
+    !has_cr(INSTALL_SH) && !has_cr(PROC_MTD) && !has_cr(README),
+    "assets/p1-aio-installer has CRLF line ends: check out with .gitattributes (assets/** -text)"
+);
 const SECTOR: usize = 4096;
 
 /// An install bundle and where it came from.

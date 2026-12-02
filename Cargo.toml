@@ -1,6 +1,6 @@
 [package]
 name = "fpvos-flasher-companion"
-version = "0.1.4-preview1"
+version = "0.1.4-preview"
 license-file = "LICENSE"
 edition = "2021"
 build = "build.rs"

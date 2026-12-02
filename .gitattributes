@@ -1,0 +1,5 @@
+# Everything under assets/ is built into the app byte for byte (include_bytes!),
+# so git never converts it on checkout. Windows checks text out with CRLF line
+# ends otherwise: the 0.1.4-preview1 release embedded install.sh that way, and a
+# stock AIO's shell stopped at "set -eu\r" (src/aio_bundle.rs checks for it).
+assets/** -text
