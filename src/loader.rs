@@ -61,15 +61,14 @@ extern "C" {
     fn libusb_get_device_list(ctx: *mut c_void, list: *mut *mut *mut c_void) -> isize;
     fn libusb_free_device_list(list: *mut *mut c_void, unref_devices: c_int);
     fn libusb_get_device_descriptor(dev: *mut c_void, desc: *mut DeviceDescriptor) -> c_int;
-    #[cfg(not(target_os = "windows"))]
     fn libusb_get_config_descriptor(dev: *mut c_void, index: u8, config: *mut *const ConfigDescriptor) -> c_int;
-    #[cfg(not(target_os = "windows"))]
     fn libusb_free_config_descriptor(config: *const ConfigDescriptor);
 }
 
-// libusb's parsed configuration: only the fields up to what is read here.
-// (Windows reads the same from SetupAPI: win::interface_classes.)
-#[cfg(not(target_os = "windows"))]
+// libusb's parsed configuration. Detection reads interface classes from it on
+// macOS (Windows reads them from SetupAPI: win::interface_classes, without
+// opening anything); the P1 AIO install reads the RNDIS function's interfaces
+// and endpoints from it on every platform (`rndis_interfaces`).
 #[repr(C)]
 struct ConfigDescriptor {
     b_length: u8,
@@ -83,14 +82,12 @@ struct ConfigDescriptor {
     interface: *const Interface,
 }
 
-#[cfg(not(target_os = "windows"))]
 #[repr(C)]
 struct Interface {
     altsetting: *const InterfaceDescriptor,
     num_altsetting: c_int,
 }
 
-#[cfg(not(target_os = "windows"))]
 #[repr(C)]
 struct InterfaceDescriptor {
     b_length: u8,
@@ -102,9 +99,84 @@ struct InterfaceDescriptor {
     b_interface_sub_class: u8,
     b_interface_protocol: u8,
     i_interface: u8,
-    endpoint: *const c_void,
+    endpoint: *const EndpointDescriptor,
     extra: *const c_uchar,
     extra_length: c_int,
+}
+
+#[repr(C)]
+struct EndpointDescriptor {
+    b_length: u8,
+    b_descriptor_type: u8,
+    b_endpoint_address: u8,
+    bm_attributes: u8,
+    w_max_packet_size: u16,
+    b_interval: u8,
+    b_refresh: u8,
+    b_synch_address: u8,
+    extra: *const c_uchar,
+    extra_length: c_int,
+}
+
+/// The RNDIS function's interface and endpoint numbers on a device's first
+/// configuration: (control interface, data interface, bulk-IN, bulk-OUT). The
+/// control interface is a CDC comm interface with a vendor protocol, or a
+/// wireless/RNDIS-class interface; the data interface is CDC-data with a bulk
+/// IN and OUT. None if the device has no such pair.
+pub(crate) fn rndis_interfaces(dev: *mut c_void) -> Option<(u8, u8, u8, u8)> {
+    const CLASS_CDC_COMM: u8 = 0x02;
+    const CLASS_CDC_DATA: u8 = 0x0A;
+    const CLASS_WIRELESS: u8 = 0xE0;
+    const EP_DIR_IN: u8 = 0x80;
+    const EP_TYPE_BULK: u8 = 0x02;
+
+    let mut cfg: *const ConfigDescriptor = std::ptr::null();
+    if unsafe { libusb_get_config_descriptor(dev, 0, &mut cfg) } != 0 || cfg.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let c = &*cfg;
+        let mut control_iface: Option<u8> = None;
+        let mut data: Option<(u8, u8, u8)> = None;
+        if !c.interface.is_null() {
+            for i in 0..c.b_num_interfaces as isize {
+                let iface = &*c.interface.offset(i);
+                if iface.num_altsetting <= 0 || iface.altsetting.is_null() {
+                    continue;
+                }
+                let d = &*iface.altsetting;
+                let is_control = (d.b_interface_class == CLASS_CDC_COMM && d.b_interface_protocol == 0xFF)
+                    || (d.b_interface_class == CLASS_WIRELESS
+                        && d.b_interface_sub_class == 0x01
+                        && d.b_interface_protocol == 0x03);
+                if is_control && control_iface.is_none() {
+                    control_iface = Some(d.b_interface_number);
+                }
+                if d.b_interface_class == CLASS_CDC_DATA && data.is_none() && !d.endpoint.is_null() {
+                    let (mut bin, mut bout) = (None, None);
+                    for e in 0..d.b_num_endpoints as isize {
+                        let ep = &*d.endpoint.offset(e);
+                        if ep.bm_attributes & 0x03 == EP_TYPE_BULK {
+                            if ep.b_endpoint_address & EP_DIR_IN != 0 {
+                                bin = Some(ep.b_endpoint_address);
+                            } else {
+                                bout = Some(ep.b_endpoint_address);
+                            }
+                        }
+                    }
+                    if let (Some(bin), Some(bout)) = (bin, bout) {
+                        data = Some((d.b_interface_number, bin, bout));
+                    }
+                }
+            }
+        }
+        match (control_iface, data) {
+            (Some(ci), Some((di, bin, bout))) => Some((ci, di, bin, bout)),
+            _ => None,
+        }
+    };
+    unsafe { libusb_free_config_descriptor(cfg) };
+    result
 }
 
 /// The class of each interface of a device's first configuration, read from
@@ -201,7 +273,7 @@ const EP_IN: c_uchar = 0x81;
 
 const MAGIC: [u8; 8] = [4, 85, 255, 170, 65, 82, 84, 79];
 
-const SCRATCH: u64 = 0x24bf_f000;
+pub const SCRATCH: u64 = 0x24bf_f000;
 
 /// The v1 boot line's settings (fdt_high, initrd_high, bootm_boot_mode) in
 /// commands of at most 15 characters, for one-packet mode; names too long for
@@ -241,6 +313,11 @@ pub struct Layout {
     write_chunk: usize,
     /// v2 takes U-Boot commands of at most 15 characters; v1 takes long ones.
     pub short_commands: bool,
+    /// The first byte of every frame, which the loader compares with the first
+    /// byte of its magic. 4 for the P1 and SteadyDigital (the web flasher's
+    /// HID report, which `adapt` makes the loader take); 255 for the P1 AIO,
+    /// whose magic is used as it is and never patched (as its RAM kit does).
+    report: u8,
 }
 
 /// P1 stock 1.0.44.
@@ -259,6 +336,7 @@ pub const V1: Layout = Layout {
     ],
     write_chunk: 960,
     short_commands: false,
+    report: 4,
 };
 
 /// P1 stock 2.x and the SteadyDigital.
@@ -277,6 +355,30 @@ pub const V2: Layout = Layout {
     ],
     write_chunk: 15,
     short_commands: true,
+    report: 4,
+};
+
+/// The P1 AIO's stock 2.1.2 U-Boot (SHA-256 183e0d39...), relocated to
+/// 0x2fe6e000 on its 256 MiB of RAM: the offsets and fingerprints of the AIO
+/// RAM kit's bootloader-policy.json, which has run on a unit. Driven as that
+/// kit drives it: report 255, 15-byte frames, short commands.
+const AIO_BASE: u64 = 0x2fe6_e000;
+pub const AIO: Layout = Layout {
+    family: "P1 AIO stock 2.1.2",
+    magic: AIO_BASE + 444336,
+    table: AIO_BASE + 444104,
+    callback: AIO_BASE + 444264,
+    command: AIO_BASE + 132912,
+    callbacks: [AIO_BASE + 248296, 0, 0, 0, AIO_BASE + 249128, AIO_BASE + 249584, 0],
+    fingerprints: [
+        Fingerprint { address: AIO_BASE + 249128, sha256: "4424c6e18b88cd4f4ca7f8165df6b8f5ebe0785ace4a8503b35f4f57e6fc70ec" },
+        Fingerprint { address: AIO_BASE + 249584, sha256: "3814e960cd09ae28c8068889bd13c5c4a75cac9a5dff409164a9921168d90fdb" },
+        Fingerprint { address: AIO_BASE + 132912, sha256: "d5e7caa635ba5af4b785d0e665f8ddeccadd6c2f7e3afaa483725954a328992e" },
+        Fingerprint { address: AIO_BASE + 246000, sha256: "fa1863401a64e73cb609ac67db1e64163a8998c6d83c7672557afcec67709910" },
+    ],
+    write_chunk: 15,
+    short_commands: true,
+    report: 255,
 };
 
 const WRITE_DEPTH: i32 = 8; // async frames kept in flight
@@ -460,7 +562,7 @@ impl Loader {
         let mut off = 0usize;
         while off < size {
             let count = std::cmp::min(self.read_chunk, size - off);
-            self.out(5, &Self::setup(b"ufgt", count as u32, addr + off as u64), 4)?;
+            self.out(5, &Self::setup(b"ufgt", count as u32, addr + off as u64), self.layout.report)?;
             // Ask for exactly the reply's length. A transfer only ends on a short
             // packet or a full buffer: the P1's 16-byte reads answer 48 + 16 = 64
             // bytes, one full-speed packet exactly, so a larger buffer would wait
@@ -500,14 +602,14 @@ impl Loader {
     /// Synchronous write, one frame at a time: each waits for the last, as the
     /// web flasher writes (it awaits every report). `progress(done, total)`.
     fn write_sync_progress(&self, addr: u64, data: &[u8], mut progress: impl FnMut(usize, usize)) -> Result<(), String> {
-        self.out(4, &Self::setup(b"uftr", data.len() as u32, addr), 4)?;
+        self.out(4, &Self::setup(b"uftr", data.len() as u32, addr), self.layout.report)?;
         let mut off = 0usize;
         while off < data.len() {
             let mut c = std::cmp::min(self.chunk(), data.len() - off);
             if c == 16 {
                 c = 8; // a 16-byte body is read as a transfer setup, not data
             }
-            self.out(4, &data[off..off + c], 4)?;
+            self.out(4, &data[off..off + c], self.layout.report)?;
             off += c;
             if off % 65536 < c || off == data.len() {
                 progress(off, data.len());
@@ -525,7 +627,7 @@ impl Loader {
         data: &[u8],
         mut progress: impl FnMut(usize, usize),
     ) -> Result<(), String> {
-        self.out(4, &Self::setup(b"uftr", data.len() as u32, addr), 4)?;
+        self.out(4, &Self::setup(b"uftr", data.len() as u32, addr), self.layout.report)?;
         let mut state = Counters { inflight: 0, failed: 0 };
         let st: *mut Counters = &mut state;
         let total = data.len();
@@ -537,7 +639,7 @@ impl Loader {
                 if c == 16 {
                     c = 8; // a 16-byte body is read as a transfer setup, not data
                 }
-                let boxed = Self::frame(4, &data[off..off + c], 4).into_boxed_slice();
+                let boxed = Self::frame(4, &data[off..off + c], self.layout.report).into_boxed_slice();
                 let len = boxed.len() as c_int;
                 let ptr = Box::into_raw(boxed) as *mut u8;
                 let t = unsafe { libusb_alloc_transfer(0) };
@@ -583,7 +685,7 @@ impl Loader {
         if self.one_packet() && text.len() > 15 {
             return Err(format!("internal: command too long ({text})"));
         }
-        self.out(6, text.as_bytes(), 4)?;
+        self.out(6, text.as_bytes(), self.layout.report)?;
         sleep(Duration::from_millis(200));
         Ok(())
     }
@@ -591,8 +693,12 @@ impl Loader {
     // --- probe + verify ---
 
     /// Whether the loader answers at `l`'s magic (a read: changes nothing).
-    fn answers(&self, l: &Layout) -> bool {
-        matches!(self.read(l.magic, 8), Ok(m) if m == MAGIC)
+    fn answers(&mut self, l: &'static Layout) -> bool {
+        // frames carry the candidate's report byte, and its magic starts with it
+        let was = std::mem::replace(&mut self.layout, l);
+        let yes = matches!(self.read(l.magic, 8), Ok(m) if m[0] == l.report && m[1..] == MAGIC[1..]);
+        self.layout = was;
+        yes
     }
 
     /// Find the bootloader: first read-only (one adapted by an earlier try
@@ -607,6 +713,9 @@ impl Loader {
             }
         }
         for l in self.candidates {
+            if l.report != 4 {
+                continue; // its magic is never patched: it answers as it is, or not
+            }
             for _ in 0..4 {
                 self.out(4, &Self::setup(b"uftr", 1, l.magic), 255)?;
                 self.out(4, &[4u8], 255)?;
@@ -688,6 +797,47 @@ impl Loader {
         Ok(())
     }
 
+    /// Read verified loader's RAM (the AIO's staged boot checks its results there).
+    pub fn peek(&self, addr: u64, size: usize) -> Result<Vec<u8>, String> {
+        if !self.verified {
+            return Err("internal: read before verify".into());
+        }
+        if !(0x2000_0000..0x3000_0000).contains(&addr) || addr + size as u64 > 0x3000_0000 {
+            return Err(format!("internal: read outside RAM ({addr:#x})"));
+        }
+        self.read(addr, size)
+    }
+
+    /// Write the four-byte scratch word results are fetched through.
+    pub fn poke_scratch(&self, word: [u8; 4]) -> Result<(), String> {
+        if !self.verified {
+            return Err("internal: write before verify".into());
+        }
+        self.write_sync(SCRATCH, &word)
+    }
+
+    /// `load_image`, one frame at a time (slower; the AIO RAM kit's way).
+    pub fn load_image_sync(&self, addr: u64, data: &[u8], crc32_host: u32, progress: impl FnMut(usize, usize)) -> Result<(), String> {
+        if !self.verified {
+            return Err("internal: load before verify".into());
+        }
+        self.write_sync_progress(addr, data, progress)?;
+        self.crc_check(addr, data.len(), crc32_host)
+    }
+
+    fn crc_check(&self, addr: u64, len: usize, crc32_host: u32) -> Result<(), String> {
+        self.write_sync(SCRATCH, &[0u8; 4])?;
+        self.command(&format!("set a {addr:x}"))?;
+        self.command(&format!("set n {len:x}"))?;
+        self.command(&format!("set s {SCRATCH:x}"))?;
+        self.command("crc32 $a $n $s")?;
+        let got = self.read(SCRATCH, 4)?;
+        if u32::from_be_bytes([got[0], got[1], got[2], got[3]]) != crc32_host {
+            return Err(format!("On-device checksum mismatch (device {:02x}{:02x}{:02x}{:02x}, expected {crc32_host:08x}).", got[0], got[1], got[2], got[3]));
+        }
+        Ok(())
+    }
+
     /// Run a fixed list of short U-Boot commands (each within the 15-character
     /// frame limit), after verification only.
     pub fn commands(&self, list: &[&str]) -> Result<(), String> {
@@ -722,7 +872,7 @@ impl Loader {
         self.command(&format!("set a {KERNEL_ADDR:x}"))?;
         self.command(&format!("set r {INITRD_ADDR:x}"))?;
         self.command(&format!("set f {DTB_ADDR:x}"))?;
-        self.out(6, b"bootm $a $r $f", 4)?;
+        self.out(6, b"bootm $a $r $f", self.layout.report)?;
         Ok(())
     }
 }
@@ -764,6 +914,33 @@ extern "C" fn write_cb(t: *mut Transfer) {
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use super::*;
+
+    /// The P1 AIO's loader is driven with the bytes its RAM kit sends
+    /// (aio-ram.py's packet(), which has run on a unit) and at the addresses
+    /// of the kit's bootloader-policy.json at relocation base 0x2fe6e000.
+    #[test]
+    fn the_aio_loader_gets_the_kits_frames_and_addresses() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(
+            hex(&Loader::frame(5, &Loader::setup(b"ufgt", 15, AIO.magic), AIO.report)),
+            "ff55ffaa4152544f0000000000000000400000000100000000000000010000000000000005000c001000000000000000756667740f000000b0a7ed2f00000000"
+        );
+        assert_eq!(
+            hex(&Loader::frame(4, &Loader::setup(b"uftr", 8, AIO.callback), AIO.report)),
+            "ff55ffaa4152544f0000000000000000400000000100000000000000010000000000000004000c001000000000000000756674720800000068a7ed2f00000000"
+        );
+        assert_eq!(
+            hex(&Loader::frame(6, b"bootm go $a", AIO.report)),
+            "ff55ffaa4152544f00000000000000003b0000000100000000000000010000000000000006000c000b00000000000000626f6f746d20676f202461"
+        );
+        assert_eq!((AIO.magic, AIO.table, AIO.callback, AIO.command), (0x2feda7b0, 0x2feda6c8, 0x2feda768, 0x2fe8e730));
+        assert_eq!(AIO.callbacks, [0x2feaa9e8, 0, 0, 0, 0x2feaad28, 0x2feaaef0, 0]);
+        let prints: Vec<(u64, &str)> = AIO.fingerprints.iter().map(|f| (f.address, &f.sha256[..8])).collect();
+        assert_eq!(prints, [(0x2feaad28, "4424c6e1"), (0x2feaaef0, "3814e960"), (0x2fe8e730, "d5e7caa6"), (0x2feaa0f0, "fa186340")]);
+        // the P1's own frames are unchanged: report 4
+        assert_eq!((V1.report, V2.report), (4, 4));
+        assert_eq!(Loader::frame(6, b"x", V2.report)[0], 4);
+    }
 
     // Whatever is plugged in: every device's interface classes read without
     // opening it, one per interface its configuration declares.

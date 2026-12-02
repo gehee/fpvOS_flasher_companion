@@ -70,6 +70,11 @@ pub enum Board {
     P1Air,
     /// The VR04 goggles or the P1 HD VRX (Standard, Nano): one recovery for all of them.
     P1Gnd,
+    /// The P1 AIO: the P1 Air's board on SPI NOR. No installer in memory:
+    /// fpvOS goes onto its spare flash bank from stock, over stock's USB
+    /// network (`aio`). Over USB a stock AIO is a stock P1 Air, so the window
+    /// asks which it is; it is not in `ALL` (the bootloader boards).
+    P1Aio,
 }
 
 impl Board {
@@ -78,6 +83,7 @@ impl Board {
             Board::SteadyDigital => "Skyzone SteadyDigital",
             Board::P1Air => "BETAFPV P1 Air",
             Board::P1Gnd => "BETAFPV VR04 goggles or P1 HD VRX",
+            Board::P1Aio => "BETAFPV P1 AIO",
         }
     }
     pub fn id(self) -> &'static str {
@@ -85,6 +91,7 @@ impl Board {
             Board::SteadyDigital => "steadydigital",
             Board::P1Air => "p1-air",
             Board::P1Gnd => "p1-gnd",
+            Board::P1Aio => "p1-aio",
         }
     }
     pub fn from_id(s: &str) -> Option<Board> {
@@ -112,7 +119,7 @@ impl Board {
     fn read_chunk(self) -> usize {
         match self {
             Board::SteadyDigital => 8,
-            Board::P1Air | Board::P1Gnd => 16,
+            Board::P1Air | Board::P1Gnd | Board::P1Aio => 16,
         }
     }
     /// Data bytes per write frame where the board fixes it; None: the
@@ -120,7 +127,7 @@ impl Board {
     fn write_chunk(self) -> Option<usize> {
         match self {
             Board::SteadyDigital => Some(15),
-            Board::P1Air | Board::P1Gnd => None,
+            Board::P1Air | Board::P1Gnd | Board::P1Aio => None,
         }
     }
     /// The bootloaders the board may have, in probing order (see
@@ -128,28 +135,17 @@ impl Board {
     fn bootloaders(self) -> &'static [&'static Layout] {
         match self {
             Board::SteadyDigital => &[&V2],
-            Board::P1Air | Board::P1Gnd => &[&V1, &V2],
+            Board::P1Air | Board::P1Gnd | Board::P1Aio => &[&V1, &V2],
         }
     }
-    fn kernel(self) -> (&'static [u8], &'static str) {
+    /// The installer images (kernel, device tree, initrd) with their SHA-256,
+    /// or None for a board with none (the P1 AIO).
+    fn payload(self) -> Option<[(&'static [u8], &'static str); 3]> {
         match self {
-            Board::SteadyDigital => (SD_KERNEL, SD_KERNEL_SHA),
-            Board::P1Air => (P1_KERNEL, P1_KERNEL_SHA),
-            Board::P1Gnd => (P1G_KERNEL, P1G_KERNEL_SHA),
-        }
-    }
-    fn dtb(self) -> (&'static [u8], &'static str) {
-        match self {
-            Board::SteadyDigital => (SD_DTB, SD_DTB_SHA),
-            Board::P1Air => (P1_DTB, P1_DTB_SHA),
-            Board::P1Gnd => (P1G_DTB, P1G_DTB_SHA),
-        }
-    }
-    fn initrd(self) -> (&'static [u8], &'static str) {
-        match self {
-            Board::SteadyDigital => (SD_INITRD, SD_INITRD_SHA),
-            Board::P1Air => (P1_INITRD, P1_INITRD_SHA),
-            Board::P1Gnd => (P1G_INITRD, P1G_INITRD_SHA),
+            Board::SteadyDigital => Some([(SD_KERNEL, SD_KERNEL_SHA), (SD_DTB, SD_DTB_SHA), (SD_INITRD, SD_INITRD_SHA)]),
+            Board::P1Air => Some([(P1_KERNEL, P1_KERNEL_SHA), (P1_DTB, P1_DTB_SHA), (P1_INITRD, P1_INITRD_SHA)]),
+            Board::P1Gnd => Some([(P1G_KERNEL, P1G_KERNEL_SHA), (P1G_DTB, P1G_DTB_SHA), (P1G_INITRD, P1G_INITRD_SHA)]),
+            Board::P1Aio => None,
         }
     }
     /// U-Boot commands sent before `bootm` on the v2 loader, or none to leave
@@ -174,6 +170,7 @@ impl Board {
             Board::SteadyDigital => Vec::new(),
             Board::P1Air => P1_AIR_BOOTARGS.iter().chain(P1_BOOT_ENV.iter()).copied().collect(),
             Board::P1Gnd => P1_BOOT_ENV.to_vec(),
+            Board::P1Aio => Vec::new(),
         }
     }
 }
@@ -189,6 +186,13 @@ pub enum Step {
     Verify,
     Load,
     Boot,
+    /// The P1 AIO install: connect to stock, send the bundle, check, then
+    /// write the spare bank (or switch to it).
+    Connect,
+    Send,
+    Check,
+    Write,
+    Switch,
 }
 
 impl Step {
@@ -200,11 +204,28 @@ impl Step {
             Step::Verify => "verify",
             Step::Load => "load",
             Step::Boot => "boot",
+            Step::Connect => "connect",
+            Step::Send => "send",
+            Step::Check => "check",
+            Step::Write => "write",
+            Step::Switch => "switch",
         }
     }
     pub fn from_id(s: &str) -> Option<Step> {
-        [Step::Authorize, Step::Reboot, Step::Driver, Step::Verify, Step::Load, Step::Boot]
-            .into_iter()
+        [
+            Step::Authorize,
+            Step::Reboot,
+            Step::Driver,
+            Step::Verify,
+            Step::Load,
+            Step::Boot,
+            Step::Connect,
+            Step::Send,
+            Step::Check,
+            Step::Write,
+            Step::Switch,
+        ]
+        .into_iter()
             .find(|step| step.id() == s)
     }
 }
@@ -220,6 +241,8 @@ pub enum Update {
     #[allow(dead_code)]
     NeedsWinusb { driver: String },
     Finished { dry_run: bool },
+    /// The P1 AIO install step finished: check, bank1 or select.
+    Installed(crate::aio::Mode),
     Failed(String),
     /// macOS: the administrator prompt was dismissed before anything ran.
     Cancelled,
@@ -293,6 +316,13 @@ pub fn needs_elevation() -> bool {
     platform::needs_elevation()
 }
 
+/// Wait for the USB loader (1d6b:0100) and open it; on Windows this also puts
+/// WinUSB on it when it has another driver (the P1 AIO's loader steps).
+pub fn loader_ready(link: &mut Loader, reboot_sent: bool, report: &Report) -> Result<(), String> {
+    platform::preflight()?;
+    platform::wait_for_loader(link, reboot_sent, report)
+}
+
 /// A sink for `Update`s. The CLI prints them; the GUI forwards them to its
 /// window thread.
 pub type Report<'a> = dyn Fn(Update) + 'a;
@@ -314,9 +344,9 @@ fn load(link: &Loader, name: &str, addr: u64, bytes: &[u8], base: usize, grand: 
 }
 
 fn run_inner(dry_run: bool, board: Board, report: &Report) -> Result<(), String> {
-    let (kernel, kernel_sha) = board.kernel();
-    let (dtb, dtb_sha) = board.dtb();
-    let (initrd, initrd_sha) = board.initrd();
+    let Some([(kernel, kernel_sha), (dtb, dtb_sha), (initrd, initrd_sha)]) = board.payload() else {
+        return Err(format!("The {} takes fpvOS from its stock firmware, not through its bootloader.", board.label()));
+    };
     if sha256(kernel) != kernel_sha || sha256(dtb) != dtb_sha || sha256(initrd) != initrd_sha {
         return Err("Bundled recovery payload failed its integrity check.".into());
     }
@@ -387,7 +417,7 @@ pub fn run_console(dry_run: bool, board: Board) -> bool {
     let last: RefCell<i32> = RefCell::new(-1);
     let report = |u: Update| match u {
         Update::Status(s) => println!("{s}"),
-        Update::Step(_) | Update::Cancelled => {}
+        Update::Step(_) | Update::Cancelled | Update::Installed(_) => {}
         Update::Progress { done, total, .. } => {
             let pct = (done * 100 / total.max(1)) as i32;
             let mut l = last.borrow_mut();
@@ -414,7 +444,7 @@ pub fn run_console(dry_run: bool, board: Board) -> bool {
             } else {
                 println!("Done. The unit is now in fpvOS recovery mode and has left the bootloader.");
                 println!("Open the fpvOS web flasher — it will take over and install over Web Serial:");
-                println!("    {FLASHER_URL}");
+                println!("    {}", crate::page::flasher_url_now());
                 println!("(In Chrome or Edge, click Install and pick the unit's serial port.)");
                 println!("If anything looks wrong, power-cycle the unit: nothing was written to flash.");
             }
@@ -427,7 +457,8 @@ pub fn run_console(dry_run: bool, board: Board) -> bool {
 
 /// Elevated-worker front end: append each `Update` to `status_path` as a
 /// tab-separated line the GUI tails. Formats:
-///   S <text> | T <step> | P <name> <done> <total> | W <driver> | D <0|1> | F <text> | C
+///   S <text> | T <step> | P <name> <done> <total> | W <driver> | D <0|1> |
+///   I <check|bank1|select> | F <text> | C
 pub fn run_worker(dry_run: bool, board: Board, status_path: &str) -> bool {
     use std::cell::RefCell;
     use std::io::Write;
@@ -444,6 +475,7 @@ pub fn run_worker(dry_run: bool, board: Board, status_path: &str) -> bool {
         Update::Progress { name, done, total } => write(format!("P\t{name}\t{done}\t{total}")),
         Update::NeedsWinusb { driver } => write(format!("W\t{driver}")),
         Update::Finished { dry_run } => write(format!("D\t{}", if dry_run { 1 } else { 0 })),
+        Update::Installed(m) => write(format!("I\t{}", m.arg())),
         Update::Failed(e) => write(format!("F\t{e}")),
         Update::Cancelled => write("C".into()),
     };
@@ -468,12 +500,26 @@ pub fn parse_line(line: &str) -> Option<Update> {
         }
         "W" => Some(Update::NeedsWinusb { driver: rest.to_string() }),
         "D" => Some(Update::Finished { dry_run: rest.trim() == "1" }),
+        "I" => crate::aio::Mode::from_any(rest.trim()).map(Update::Installed),
         "F" => Some(Update::Failed(rest.to_string())),
         _ => None,
     }
 }
 
 /// Open a URL in the default browser (best effort).
+/// A program the app runs for its output (curl): on Windows without a
+/// console window of its own, which a windowed app's child otherwise opens
+/// for as long as it runs.
+pub fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
@@ -486,19 +532,36 @@ pub fn open_url(url: &str) {
 // ---- Platform: macOS -------------------------------------------------------
 
 /// After the restart command: a unit that takes it drops its stock serial port
-/// (or is already its bootloader) within seconds. One whose port stays never
-/// read the command: the P1 AIO's stock firmware runs no service on that port.
-const RESTART_NOT_TAKEN: &str = "The unit did not take the restart command: nothing in its stock firmware listened for it on its USB serial port. That is the case of the BETAFPV P1 AIO, which this app does not support (its stock firmware has no such service, and its flash is not the P1 Air's). For another unit, unplug it and its power, plug it back in, and try again.";
+/// (or is already its bootloader) within seconds. Stock's service on that
+/// port starts some seconds after the port itself (a unit just plugged in or
+/// power-cycled), and a command sent before then is lost: so it is sent again
+/// every few seconds while the port stays.
+const RESTART_NOT_TAKEN: &str = "The unit did not take the restart command: its stock firmware did not answer it on its USB serial port, though it was sent several times. Unplug it and its power, plug it back in, wait until it has fully started, and try again. Close any other program using its serial port.";
+const RESTART_WAIT: u64 = 40;
 
 fn restart_taken(report: &Report) -> Result<(), String> {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let start = std::time::Instant::now();
+    let until = start + std::time::Duration::from_secs(RESTART_WAIT);
+    let mut resend_at = start + std::time::Duration::from_secs(4);
     loop {
         if platform::loader_present() || !platform::stock_port_present() {
             return Ok(());
         }
-        if std::time::Instant::now() >= until {
-            report(Update::Status("The stock serial port is still there 12 s after the restart command.".into()));
+        let now = std::time::Instant::now();
+        if now >= until {
+            report(Update::Status(format!("The stock serial port is still there {RESTART_WAIT} s after the first restart command.")));
             return Err(RESTART_NOT_TAKEN.into());
+        }
+        if now >= resend_at {
+            resend_at = now + std::time::Duration::from_secs(4);
+            let how = match platform::resend_restart() {
+                Ok(()) => "sent".to_string(),
+                Err(e) => format!("not sent: {e}"),
+            };
+            report(Update::Status(format!(
+                "The unit is still on stock {} s after the restart command: sending it again ({how}).",
+                start.elapsed().as_secs()
+            )));
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
@@ -588,6 +651,14 @@ mod platform {
         crate::loader::present().2
     }
 
+    /// The restart command once more, to the stock port still present.
+    pub fn resend_restart() -> Result<(), String> {
+        match usbmodem_ports().as_slice() {
+            [port] => reboot(port),
+            _ => Ok(()),
+        }
+    }
+
     pub fn enter_loader(report: &Report) -> Result<bool, String> {
         // The reboot packet is the same for both boards; just send it to the one
         // stock serial that is present.
@@ -675,6 +746,14 @@ mod platform {
         loader_driver().is_some()
     }
 
+    /// The restart command once more, to the stock port still present.
+    pub fn resend_restart() -> Result<(), String> {
+        match win::com_port(&[STOCK_SD, STOCK_P1]) {
+            Some(port) => win::write_serial(&port, &REBOOT_PACKET),
+            None => Ok(()),
+        }
+    }
+
     pub fn enter_loader(report: &Report) -> Result<bool, String> {
         let Some(port) = win::com_port(&[STOCK_SD, STOCK_P1]) else {
             report(Update::Status("No stock serial port found; assuming the unit is already in the bootloader.".into()));
@@ -683,8 +762,8 @@ mod platform {
         report(Update::Status(format!("Rebooting into the bootloader via {port}…")));
         match win::write_serial(&port, &REBOOT_PACKET) {
             Ok(()) => {}
-            // nothing on the unit read the port: the command was never taken
-            Err(e) if e.contains("did not take") => return Err(super::RESTART_NOT_TAKEN.into()),
+            // not taken yet: restart_taken sends it again
+            Err(e) if e.contains("did not take") => report(Update::Status(e)),
             Err(e) => return Err(format!("Could not reboot the unit into the bootloader: {e}")),
         }
         Ok(true)
@@ -720,29 +799,35 @@ mod platform {
     // helper, the prompt is declined or the install fails; the caller then
     // falls back to the manual Zadig step.
     fn install_winusb(report: &Report) -> bool {
-        let Some(helper) = helper_path() else {
+        if helper_path().is_none() {
             return false;
-        };
-        let dest = app_dir().join("driver");
+        }
         report(Update::Status("Installing the WinUSB driver for the bootloader — approve the Windows prompt…".into()));
+        match bind_winusb(0x1D6B, 0x0100, None, "fpvOS recovery bootloader", "driver") {
+            Ok(()) => true,
+            Err(e) => {
+                report(Update::Status(e));
+                false
+            }
+        }
+    }
+
+    /// Bind WinUSB to the USB device `vid:pid`, or to one interface `iid` (its
+    /// `MI_xx`) of a composite one, with the helper run as administrator: one
+    /// UAC prompt. The driver files go to `dest` under the app's folder.
+    pub fn bind_winusb(vid: u16, pid: u16, iid: Option<u8>, name: &str, dest: &str) -> Result<(), String> {
+        let helper = helper_path().ok_or("This build has no WinUSB driver helper (fpvos-winusb.exe).")?;
+        let dest = app_dir().join(dest);
+        let iid = iid.map(|i| format!(" --iid {i}")).unwrap_or_default();
         let args = format!(
-            "--vid 0x1D6B --pid 0x0100 --type 0 --name \"fpvOS recovery bootloader\" --manufacturer fpvOS --silent --dest \"{}\"",
+            "--vid 0x{vid:04X} --pid 0x{pid:04X}{iid} --type 0 --name \"{name}\" --manufacturer fpvOS --silent --dest \"{}\"",
             dest.display()
         );
         match win::run_elevated(&helper, &args) {
-            win::Elevated::Exited(0) => true,
-            win::Elevated::Exited(code) => {
-                report(Update::Status(format!("The WinUSB driver install failed (code {code}).")));
-                false
-            }
-            win::Elevated::Declined => {
-                report(Update::Status("The driver install was not approved.".into()));
-                false
-            }
-            win::Elevated::Failed(e) => {
-                report(Update::Status(format!("Could not start the driver install (error {e}).")));
-                false
-            }
+            win::Elevated::Exited(0) => Ok(()),
+            win::Elevated::Exited(code) => Err(format!("The WinUSB driver install failed (code {code}).")),
+            win::Elevated::Declined => Err("The driver install was not approved.".into()),
+            win::Elevated::Failed(e) => Err(format!("Could not start the driver install (error {e}).")),
         }
     }
 
@@ -797,6 +882,10 @@ mod platform {
     }
 }
 
+/// Bind WinUSB to a USB device or one interface of it (Windows).
+#[cfg(target_os = "windows")]
+pub use platform::bind_winusb;
+
 // ---- Platform: other (unsupported) -----------------------------------------
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -818,6 +907,9 @@ mod platform {
     }
     pub fn stock_port_present() -> bool {
         false
+    }
+    pub fn resend_restart() -> Result<(), String> {
+        Ok(())
     }
 
     pub fn loader_present() -> bool {
@@ -900,8 +992,23 @@ mod tests {
     }
 
     #[test]
+    fn worker_lines_carry_the_aio_steps_and_result() {
+        for step in [Step::Connect, Step::Send, Step::Check, Step::Write, Step::Switch] {
+            assert!(matches!(parse_line(&format!("T\t{}", step.id())), Some(Update::Step(s)) if s == step));
+        }
+        for m in [crate::aio::Mode::Check, crate::aio::Mode::Bank1, crate::aio::Mode::Select] {
+            assert!(matches!(parse_line(&format!("I\t{}", m.arg())), Some(Update::Installed(x)) if x == m));
+        }
+        assert!(parse_line("I\tinstall").is_none());
+    }
+
+    #[test]
     fn board_ids_round_trip() {
+        // The P1 AIO is installed from stock, never through its bootloader: not a --board.
+        assert!(Board::from_id("p1-aio").is_none());
+        assert!(Board::P1Aio.payload().is_none());
         for b in Board::ALL {
+            assert!(b.payload().is_some());
             assert!(Board::from_id(b.id()) == Some(b));
         }
         assert!(Board::from_id("p1").is_none());

@@ -23,6 +23,10 @@ const SPDRP_SERVICE: u32 = 0x4;
 const SPDRP_COMPATIBLEIDS: u32 = 0x2;
 const DICS_FLAG_GLOBAL: u32 = 0x1;
 const DIREG_DEV: u32 = 0x1;
+const DIREG_DRV: u32 = 0x2;
+const SUOI_FORCEDELETE: u32 = 0x1;
+const CM_LOCATE_DEVNODE_NORMAL: u32 = 0x0;
+const CR_SUCCESS: u32 = 0x0;
 const KEY_READ: u32 = 0x20019;
 const REG_SZ: u32 = 1;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -34,6 +38,11 @@ const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const ERROR_CANCELLED: u32 = 1223;
+const FILE_SHARE_READ: u32 = 0x1;
+const FILE_SHARE_WRITE: u32 = 0x2;
+const ENABLE_PROCESSED_INPUT: u32 = 0x1;
+const ENABLE_LINE_INPUT: u32 = 0x2;
+const ENABLE_ECHO_INPUT: u32 = 0x4;
 
 #[repr(C)]
 struct GUID {
@@ -90,6 +99,18 @@ extern "system" {
     ) -> BOOL;
     fn SetupDiOpenDevRegKey(set: HDEVINFO, data: *mut SP_DEVINFO_DATA, scope: u32, profile: u32, kind: u32, access: u32) -> HKEY;
     fn SetupDiDestroyDeviceInfoList(set: HDEVINFO) -> BOOL;
+    fn SetupUninstallOEMInfW(inf: *const u16, flags: u32, reserved: *mut c_void) -> BOOL;
+}
+
+#[link(name = "newdev")]
+extern "system" {
+    fn DiUninstallDevice(hwnd: *mut c_void, set: HDEVINFO, data: *mut SP_DEVINFO_DATA, flags: u32, reboot: *mut BOOL) -> BOOL;
+}
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Locate_DevNodeW(devnode: *mut u32, id: *const u16, flags: u32) -> u32;
+    fn CM_Reenumerate_DevNode(devnode: u32, flags: u32) -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -112,6 +133,9 @@ extern "system" {
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BOOL;
     fn GetLastError() -> u32;
+    fn GetConsoleMode(console: HANDLE, mode: *mut u32) -> BOOL;
+    fn SetConsoleMode(console: HANDLE, mode: u32) -> BOOL;
+    fn ReadConsoleW(console: HANDLE, buf: *mut u16, len: u32, read: *mut u32, control: *mut c_void) -> BOOL;
 }
 
 #[link(name = "shell32")]
@@ -154,6 +178,121 @@ pub fn interface_classes(devices: &[Device], id: &str) -> Vec<u8> {
                 .unwrap_or(0)
         })
         .collect()
+}
+
+/// The RNDIS network function of the composite device `id` (e.g.
+/// "VID_1D6B&PID_0101"): its interface number and the driver bound to it
+/// (see `aio::rndis_child` for what counts as RNDIS).
+pub fn rndis_function(devices: &[Device], id: &str) -> Option<(u8, String)> {
+    devices.iter().find_map(|d| crate::aio::rndis_child(&d.instance, &d.compatible, &d.service, id).map(|mi| (mi, d.service.clone())))
+}
+
+/// A string value of a registry key.
+fn reg_string(key: HKEY, name: &str) -> Option<String> {
+    let name = wide(name);
+    let mut buf = [0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    let mut kind = 0u32;
+    let ok = unsafe { RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, buf.as_mut_ptr() as *mut u8, &mut len) };
+    (ok == 0 && kind == REG_SZ).then(|| from_wide(&buf))
+}
+
+/// Undo a WinUSB binding this app made: every present device whose instance
+/// id contains `id` (e.g. "VID_1D6B&PID_0101&MI_") AND whose driver is named
+/// exactly `driver_name` (the `--name` the helper was given, which Windows
+/// keeps as the driver's description) is uninstalled, the driver package
+/// behind it (an `oemNN.inf`) is deleted from the driver store, and the bus is
+/// rescanned so Windows binds its own driver again. A device with any other
+/// driver is left alone. Needs administrator rights. Returns how many devices
+/// were reset.
+pub fn unbind_winusb(id: &str, driver_name: &str) -> Result<usize, String> {
+    let mut infs: Vec<String> = Vec::new();
+    let mut reset = 0usize;
+    let mut failed: Option<u32> = None;
+    devices(None, |set, data, instance| {
+        if !instance.contains(id) {
+            return;
+        }
+        unsafe {
+            let key = SetupDiOpenDevRegKey(set, data, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
+            if key == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let desc = reg_string(key, "DriverDesc");
+            let inf = reg_string(key, "InfPath");
+            RegCloseKey(key);
+            if desc.as_deref() != Some(driver_name) {
+                return; // not ours
+            }
+            if let Some(inf) = inf {
+                // Only a third-party package; never one of Windows' own.
+                if inf.to_ascii_lowercase().starts_with("oem") && !infs.contains(&inf) {
+                    infs.push(inf);
+                }
+            }
+            if DiUninstallDevice(null_mut(), set, data, 0, null_mut()) != 0 {
+                reset += 1;
+            } else {
+                failed = Some(GetLastError());
+            }
+        }
+    });
+    if let Some(e) = failed {
+        return Err(format!("Could not uninstall the device (error {e})."));
+    }
+    for inf in &infs {
+        let w = wide(inf);
+        if unsafe { SetupUninstallOEMInfW(w.as_ptr(), SUOI_FORCEDELETE, null_mut()) } == 0 {
+            return Err(format!("Could not remove the driver package {inf} (error {}).", unsafe { GetLastError() }));
+        }
+    }
+    // Rescan from the root, as "Scan for hardware changes" does.
+    unsafe {
+        let mut root = 0u32;
+        if CM_Locate_DevNodeW(&mut root, null(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS {
+            CM_Reenumerate_DevNode(root, 0);
+        }
+    }
+    Ok(reset)
+}
+
+/// Read a line from the console with echo off (a password). Reads the console
+/// itself (CONIN$), not the standard input a windowed program may lack.
+pub fn read_password(prompt: &str) -> Result<String, String> {
+    let name = wide("CONIN$");
+    unsafe {
+        let h = CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return Err("no console to ask for the password (set FPVOS_AIO_PASSWORD)".into());
+        }
+        let mut mode = 0u32;
+        let have_mode = GetConsoleMode(h, &mut mode) != 0;
+        if have_mode {
+            SetConsoleMode(h, (mode & !ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+        }
+        eprint!("{prompt}");
+        let mut buf = [0u16; 512];
+        let mut read = 0u32;
+        let ok = ReadConsoleW(h, buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut()) != 0;
+        if have_mode {
+            SetConsoleMode(h, mode);
+        }
+        CloseHandle(h);
+        eprintln!();
+        if !ok {
+            return Err(format!("could not read the password (error {})", GetLastError()));
+        }
+        let text = String::from_utf16_lossy(&buf[..read as usize]);
+        Ok(text.trim_end_matches(['\r', '\n']).to_string())
+    }
 }
 
 /// The present devices of one setup class, or (no class) everything the USB

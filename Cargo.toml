@@ -1,12 +1,23 @@
 [package]
 name = "fpvos-flasher-companion"
-version = "0.1.3"
+version = "0.1.4-preview1"
 license-file = "LICENSE"
 edition = "2021"
 build = "build.rs"
 
 [dependencies]
 eframe = "0.29"
+# The P1 AIO's install runs on its stock firmware over SSH on its USB network
+# (src/rndis.rs, src/net.rs, src/ssh.rs). smoltcp is the userspace TCP/IP stack
+# over the RNDIS link this app drives itself with libusb, so no OS driver or
+# network setup is needed, trimmed to Ethernet + IPv4 + TCP. ssh2 is libssh2:
+# synchronous like the rest of the app, and lenient with stock's 2019 dropbear
+# (ssh-rsa host key). Its crypto is OpenSSL built statically on every system:
+# with Windows' CNG instead libssh2 has no curve25519 or ECDH key exchange,
+# and a tester's stock AIO then failed the handshake ("Unable to exchange
+# encryption keys", 2026-12-01), so openssl-on-win32.
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
 
 # Windows: the window's handle, to give its title bar the app's dark colour
 [target.'cfg(windows)'.dependencies]

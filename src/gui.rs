@@ -8,7 +8,8 @@
 //! it launches an elevated `--worker` (one administrator prompt) and tails its
 //! status file; otherwise it runs the flow in-process over a channel.
 
-use crate::engine::{self, Board, Detected, Step, Update, FLASHER_URL};
+use crate::aio::{self, Mode};
+use crate::engine::{self, Board, Detected, Step, Update};
 use crate::install;
 use crate::shot::Shot;
 use eframe::egui::{
@@ -281,6 +282,9 @@ enum Stage {
     Send,
     Install,
     Restart,
+    /// A P1 AIO on fpvOS back to stock: the request, then the restart.
+    Stock,
+    StockRestart,
 }
 
 fn stage_label(stage: Stage) -> &'static str {
@@ -292,9 +296,16 @@ fn stage_label(stage: Stage) -> &'static str {
         Stage::Run(Step::Verify) => "Check the bootloader",
         Stage::Run(Step::Load) => "Load the fpvOS installer into memory",
         Stage::Run(Step::Boot) => "Start the installer",
+        Stage::Run(Step::Connect) => "Connect to the AIO's stock firmware",
+        Stage::Run(Step::Send) => "Send fpvOS to the unit",
+        Stage::Run(Step::Check) => "Check the AIO",
+        Stage::Run(Step::Write) => "Write fpvOS to the spare flash bank",
+        Stage::Run(Step::Switch) => "Switch the AIO to fpvOS",
         Stage::Send => "Send fpvOS to the unit",
         Stage::Install => "Install it",
         Stage::Restart => "Restart on fpvOS",
+        Stage::Stock => "Ask fpvOS to select stock",
+        Stage::StockRestart => "Restart on stock",
     }
 }
 
@@ -305,6 +316,9 @@ fn stage_detail(stage: Stage) -> Option<&'static str> {
         Stage::Run(Step::Reboot) => Some("The unit disconnects and comes back as its bootloader."),
         Stage::Run(Step::Driver) => Some("Approve the Windows prompt. It happens once per computer."),
         Stage::Install => Some("fpvOS goes on the bank stock is not on: stock stays on the other one."),
+        Stage::Stock => Some("fpvOS checks that stock's bank is intact, then selects it. fpvOS stays on the spare bank."),
+        Stage::Run(Step::Check) => Some("Its stock version, its flash layout, and that the spare bank is free."),
+        Stage::Run(Step::Write) => Some("Each part is written, then read back. A few minutes: keep the AIO plugged in."),
         _ => None,
     }
 }
@@ -316,10 +330,22 @@ enum Probe {
     Known(Result<install::FpvosUnit, String>),
 }
 
+/// What detection sees, for the log.
+fn detected_text(d: Detected) -> String {
+    match d {
+        Detected::None => "no unit".into(),
+        Detected::Stock(b) => format!("stock firmware, {}", b.label()),
+        Detected::StockOneOf(_) => "stock firmware, a BETAFPV P1 (which one not known)".into(),
+        Detected::Bootloader => "the Artosyn bootloader".into(),
+        Detected::Fpvos => "fpvOS's updater (1d6b:0104)".into(),
+    }
+}
+
 /// What fpvOS's updater calls the board, as people know it.
 fn hardware_name(hw: &str) -> &'static str {
     match hw {
         "P1_SKY" => "BETAFPV P1 Air",
+        "P1_AIO" => "BETAFPV P1 AIO",
         "P1_GND" => "BETAFPV P1 ground unit",
         "SteadyDigital" => "Skyzone SteadyDigital",
         "Gnd485" => "Caddx Ascent VRX",
@@ -332,6 +358,8 @@ enum Job {
     Up(install::Update),
     Firmware(Result<install::Bundle, String>),
     Installed(Result<String, String>),
+    /// A P1 AIO's return to stock ended.
+    Stocked(Result<String, String>),
 }
 
 fn fmt_eta(secs: f32) -> String {
@@ -349,6 +377,10 @@ enum Phase {
     Idle,
     Running,
     Done { dry_run: bool },
+    /// A P1 AIO install step finished.
+    Installed(Mode),
+    /// A P1 AIO went back to stock: what to tell the user.
+    Returned(String),
     Failed(String),
 }
 
@@ -404,6 +436,21 @@ pub struct FlasherCompanionApp {
     dry_run: bool,
     demo: bool,
     shot: Option<Shot>,
+    /// The P1 AIO: stock's root password as typed (never logged or saved),
+    /// the step being run, the switch awaiting confirmation, and giving the
+    /// network back to Windows.
+    aio_password: String,
+    aio_mode: Option<Mode>,
+    confirm_switch: bool,
+    /// Ask for stock's password although the build carries one: the user
+    /// asked to, or the unit refused the built-in one.
+    aio_other_password: bool,
+    restore_rx: Option<Receiver<Result<&'static str, String>>>,
+    restore_msg: Option<Result<&'static str, String>>,
+    /// A P1 AIO on fpvOS: its return to stock asked for (awaiting the
+    /// confirmation), and running.
+    confirm_stock: bool,
+    stock_return: bool,
 }
 
 /// The Downloads folder of the user running the window.
@@ -473,6 +520,14 @@ impl FlasherCompanionApp {
             dry_run,
             demo: false,
             shot,
+            aio_password: String::new(),
+            aio_mode: None,
+            confirm_switch: false,
+            aio_other_password: false,
+            restore_rx: None,
+            restore_msg: None,
+            confirm_stock: false,
+            stock_return: false,
         }
     }
 
@@ -507,6 +562,11 @@ impl FlasherCompanionApp {
         self.wrote = false;
         self.resume_install = false;
         self.done_message = None;
+        self.aio_mode = None;
+        self.confirm_switch = false;
+        self.restore_msg = None;
+        self.confirm_stock = false;
+        self.stock_return = false;
     }
 
     /// The board being installed, as the install knows it.
@@ -519,7 +579,7 @@ impl FlasherCompanionApp {
             target: self.install_target()?,
             unit: self.unit_pick,
             file: None,
-            flasher: FLASHER_URL.to_string(),
+            flasher: None,
         })
     }
 
@@ -527,6 +587,10 @@ impl FlasherCompanionApp {
     /// before anything touches the unit), then the installer started in its
     /// memory (start_engine), then the install (start_install).
     fn start(&mut self, ctx: &egui::Context, board: Board) {
+        // a --demo screen shows made-up data: its buttons never touch a unit
+        if self.demo {
+            return;
+        }
         let unit = self.unit_pick;
         self.reset();
         self.unit_pick = unit;
@@ -543,7 +607,7 @@ impl FlasherCompanionApp {
             utc_now(),
             board.label(),
             self.unit_pick.map(|u| format!(" ({})", u.name)).unwrap_or_default(),
-            FLASHER_URL
+            crate::page::flasher_url()
         ));
         self.notice = None;
         self.phase = Phase::Running;
@@ -701,6 +765,109 @@ impl FlasherCompanionApp {
         });
     }
 
+    /// Run a P1 AIO install step in-process: reaching stock's network needs
+    /// no administrator access (Windows asks once, for its driver).
+    fn start_aio(&mut self, ctx: &egui::Context, mode: Mode) {
+        if self.demo {
+            return;
+        }
+        let password = self.aio_pw();
+        self.reset();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.log.clear();
+        self.log_file = None;
+        self.run_start = Some(Instant::now());
+        self.note(format!(
+            "fpvOS Flasher Companion {} on {} {}, BETAFPV P1 AIO install step \"{}\" (UTC {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            mode.arg(),
+            utc_now(),
+        ));
+        self.notice = None;
+        self.phase = Phase::Running;
+        self.run_board = Some(Board::P1Aio);
+        self.board_pick = Some(Board::P1Aio);
+        self.aio_mode = Some(mode);
+        let steps: &[Step] = match mode {
+            Mode::Check => &[Step::Connect, Step::Send, Step::Check],
+            Mode::Bank1 => &[Step::Connect, Step::Send, Step::Check, Step::Write],
+            Mode::Select => &[Step::Connect, Step::Send, Step::Check, Step::Switch],
+            Mode::RamBoot => &[Step::Connect, Step::Send, Step::Check, Step::Reboot, Step::Verify, Step::Load, Step::Boot],
+            Mode::LoaderStock => &[Step::Verify, Step::Switch],
+            Mode::LoaderLog => &[Step::Verify, Step::Load],
+        };
+        self.steps = steps.iter().map(|s| (Stage::Run(*s), Mark::Pending)).collect();
+        self.enter_stage(Stage::Run(steps[0]));
+        let (tx, rx) = mpsc::channel();
+        self.source = RunSource::Channel(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = move |u: Update| {
+                let _ = tx.send(u);
+                ctx.request_repaint();
+            };
+            aio::run_gui(&password, mode, &report);
+        });
+    }
+
+    /// A unit on fpvOS (a P1 AIO or P1 Air) back to stock, through its updater.
+    fn start_stock(&mut self, ctx: &egui::Context, board: Board) {
+        if self.demo {
+            return;
+        }
+        self.reset();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.log.clear();
+        self.log_file = None;
+        self.run_start = Some(Instant::now());
+        self.note(format!(
+            "fpvOS Flasher Companion {} on {} {}, {} back to stock (UTC {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            board.label(),
+            utc_now(),
+        ));
+        self.notice = None;
+        self.phase = Phase::Running;
+        self.run_board = Some(board);
+        self.stock_return = true;
+        self.probe = Probe::None;
+        self.steps = vec![(Stage::Stock, Mark::Pending), (Stage::StockRestart, Mark::Pending)];
+        self.enter_stage(Stage::Stock);
+        let (tx, rx) = mpsc::channel();
+        self.jobs = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = |u: install::Update| {
+                let _ = tx.send(Job::Up(u));
+                ctx.request_repaint();
+            };
+            let on_stock = || matches!(engine::detect(), Detected::Stock(_) | Detected::StockOneOf(_));
+            let result = install::return_to_stock(&report, &on_stock);
+            let _ = tx.send(Job::Stocked(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Give the AIO's network back to Windows' RNDIS driver (its UAC prompt
+    /// waits on another thread).
+    fn start_restore(&mut self, ctx: &egui::Context) {
+        if self.demo {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.restore_rx = Some(rx);
+        self.restore_msg = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(aio::restore());
+            ctx.request_repaint();
+        });
+    }
+
     /// A stage begins: the ones before it are done. One not in the list yet
     /// (the Windows driver) goes in right after the one that was running.
     fn enter_stage(&mut self, stage: Stage) {
@@ -730,6 +897,10 @@ impl FlasherCompanionApp {
             }
         }
         self.note(format!("Error: {message}"));
+        if message.contains(crate::ssh::PASSWORD_REFUSED) {
+            // the built-in password is not this unit's: ask for it
+            self.aio_other_password = true;
+        }
         self.phase = Phase::Failed(message);
         // what to send when asking for help, in view
         self.show_log = true;
@@ -739,6 +910,26 @@ impl FlasherCompanionApp {
 
     fn apply_job(&mut self, job: Job) {
         match job {
+            Job::Up(install::Update::Step(step)) if self.stock_return => {
+                let stage = if step == install::Step::Restart { Stage::StockRestart } else { Stage::Stock };
+                if !self.steps.iter().any(|(s, m)| *s == stage && *m == Mark::Active) {
+                    self.enter_stage(stage);
+                }
+            }
+            Job::Stocked(Ok(s)) => {
+                for (_, mark) in self.steps.iter_mut() {
+                    *mark = Mark::Done;
+                }
+                self.note(format!("Back to stock: {s}"));
+                self.phase = Phase::Returned(s);
+                self.progress = None;
+                self.jobs = None;
+                self.save_log();
+            }
+            Job::Stocked(Err(e)) => {
+                self.fail(e);
+                self.save_log();
+            }
             Job::Up(install::Update::Step(step)) => {
                 let stage = match step {
                     install::Step::Download => Stage::Download,
@@ -815,8 +1006,18 @@ impl FlasherCompanionApp {
 
     fn apply(&mut self, u: Update, finished: &mut bool) {
         match u {
-            Update::Status(s) => self.note(s),
-            Update::Step(step) => self.enter_stage(Stage::Run(step)),
+            Update::Status(s) => {
+                // the AIO installer's own lines, shown under their step
+                if let Some(line) = s.strip_prefix("fpvOS: ") {
+                    self.detail = line.trim().to_string();
+                }
+                self.note(s)
+            }
+            Update::Step(step) => {
+                self.enter_stage(Stage::Run(step));
+                self.load_start = None;
+                self.eta = None;
+            }
             Update::Progress { done, total, .. } => {
                 self.progress = Some(done as f32 / total.max(1) as f32);
                 let (t0, d0) = *self.load_start.get_or_insert((Instant::now(), done));
@@ -849,6 +1050,20 @@ impl FlasherCompanionApp {
                     self.start_install(&ctx);
                 }
             }
+            Update::Installed(mode) => {
+                for (_, mark) in self.steps.iter_mut() {
+                    *mark = Mark::Done;
+                }
+                self.phase = Phase::Installed(mode);
+                self.progress = None;
+                self.detail.clear();
+                if mode == Mode::Select {
+                    self.aio_password.clear();
+                }
+                self.note("Finished.".into());
+                self.save_log();
+                *finished = true;
+            }
             Update::Failed(e) => {
                 self.fail(e);
                 self.save_log();
@@ -863,13 +1078,21 @@ impl FlasherCompanionApp {
     }
 
     fn drain(&mut self) {
-        if let Some(rx) = &self.det_rx {
-            while let Ok(d) = rx.try_recv() {
+        let seen: Vec<Detected> = self.det_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        {
+            for d in seen {
                 // A unit choice belongs to the unit it was made for: another
                 // one plugged in (or the same one in another state) is asked anew.
                 if d != self.detected {
+                    if matches!(self.phase, Phase::Idle) || self.stock_return {
+                        self.note(format!("USB: {}", detected_text(d)));
+                    }
                     self.board_pick = None;
                     self.probe = Probe::None;
+                    // the unit is gone: so is what was typed for it
+                    if d == Detected::None {
+                        self.aio_password.clear();
+                    }
                 }
                 self.detected = d;
             }
@@ -897,13 +1120,31 @@ impl FlasherCompanionApp {
                 });
             }
         }
+        if let Some(rx) = &self.restore_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.restore_msg = Some(r);
+                self.restore_rx = None;
+            }
+        }
+        // A crash anywhere, into the log.
+        let panics: Vec<String> = crate::PANICS.lock().map(|mut p| p.drain(..).collect()).unwrap_or_default();
+        for p in panics {
+            self.note(p);
+            self.show_log = true;
+        }
+        let mut worker_gone = false;
         let mut updates: Vec<Update> = Vec::new();
         match &mut self.source {
-            RunSource::Channel(rx) => {
-                while let Ok(u) = rx.try_recv() {
-                    updates.push(u);
+            RunSource::Channel(rx) => loop {
+                match rx.try_recv() {
+                    Ok(u) => updates.push(u),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        worker_gone = true;
+                        break;
+                    }
                 }
-            }
+            },
             RunSource::File { file, buf } => {
                 let mut s = String::new();
                 let _ = file.read_to_string(&mut s);
@@ -922,9 +1163,17 @@ impl FlasherCompanionApp {
             self.apply(u, &mut finished);
         }
         let mut jobs = Vec::new();
+        let mut jobs_gone = false;
         if let Some(rx) = &self.jobs {
-            while let Ok(j) = rx.try_recv() {
-                jobs.push(j);
+            loop {
+                match rx.try_recv() {
+                    Ok(j) => jobs.push(j),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        jobs_gone = true;
+                        break;
+                    }
+                }
             }
         }
         for j in jobs {
@@ -933,19 +1182,67 @@ impl FlasherCompanionApp {
         if finished {
             self.source = RunSource::None;
         }
+        // A worker that ended without its last word (it crashed): the run
+        // must not sit at "running" for ever with nothing said.
+        let lost = (worker_gone && !finished) || (jobs_gone && self.jobs.is_some());
+        if lost && matches!(self.phase, Phase::Running) {
+            self.source = RunSource::None;
+            self.fail(WORKER_LOST.into());
+            self.save_log();
+        }
     }
 
-    /// The board a press of Start would recover.
+    /// What the user chooses between for the connected unit. A stock P1 Air
+    /// and a stock P1 AIO are the same over USB (ids, functions, strings), so
+    /// a P1 that may be the air unit may be the AIO too. The AIO is installed
+    /// from stock only, so it is never offered for a unit in its bootloader.
+    fn options(&self) -> Vec<Board> {
+        match self.detected {
+            // a P1 AIO's loader too: for its kernel log and the way back to stock
+            Detected::Bootloader => Board::ALL.into_iter().chain([Board::P1Aio]).collect(),
+            Detected::StockOneOf(list) => {
+                let mut v = list.to_vec();
+                if v.contains(&Board::P1Air) {
+                    v.push(Board::P1Aio);
+                }
+                v
+            }
+            Detected::Stock(Board::P1Air) => vec![Board::P1Air, Board::P1Aio],
+            Detected::Stock(_) | Detected::None | Detected::Fpvos => Vec::new(),
+        }
+    }
+
+    /// The board a press of Install would install.
     fn ready_board(&self) -> Option<Board> {
         match self.detected {
-            Detected::Stock(b) => Some(b),
-            // a pick made for one state never carries to the other
-            Detected::StockOneOf(list) => self.board_pick.filter(|b| list.contains(b)),
-            Detected::Bootloader => self.board_pick,
+            Detected::Stock(b) if self.options().is_empty() => Some(b),
             Detected::None | Detected::Fpvos => None,
+            // a pick made for one state never carries to the other
+            _ => self.board_pick.filter(|b| self.options().contains(b)),
+        }
+    }
+
+    /// The window is about a P1 AIO: chosen, or being installed.
+    fn is_aio(&self) -> bool {
+        self.run_board.or_else(|| self.ready_board()) == Some(Board::P1Aio)
+    }
+
+    /// The unit on fpvOS's USB id runs fpvOS with stock on its other bank
+    /// (a P1 AIO or a P1 Air): the board, for its return to stock.
+    fn fpvos_stock_bank(&self) -> Option<Board> {
+        if self.detected != Detected::Fpvos {
+            return None;
+        }
+        match &self.probe {
+            Probe::Known(Ok(install::FpvosUnit::Installed { hardware, .. })) if install::STOCK_BANK.contains(&hardware.as_str()) => {
+                Some(if hardware == install::P1_AIO { Board::P1Aio } else { Board::P1Air })
+            }
+            _ => None,
         }
     }
 }
+
+const WORKER_LOST: &str = "The app stopped working on this without a result (an internal error; the log has what it was doing). Unplug the unit and plug it back in before you try again, and send the log.";
 
 const CANCELLED: &str = "The app needs your Mac password to reach the unit over USB. Start again when you're ready.";
 
@@ -1059,28 +1356,39 @@ impl FlasherCompanionApp {
     }
 
     fn headline(&self) -> (&'static str, &'static str) {
+        if self.is_aio() || self.stock_return || matches!(self.phase, Phase::Returned(_)) {
+            return self.aio_headline();
+        }
         match &self.phase {
             Phase::Idle => match self.detected {
                 Detected::None => (
                     "Connect your unit",
-                    "Plug in a Skyzone SteadyDigital, or a BETAFPV P1 Air, VR04 goggles or P1 HD VRX, running its stock firmware and with its power connected.",
+                    "Plug in a Skyzone SteadyDigital, or a BETAFPV P1 Air, P1 AIO, VR04 goggles or P1 HD VRX, running its stock firmware and with its power connected.",
                 ),
-                Detected::StockOneOf(_) => (
+                Detected::Stock(Board::P1Air) if self.ready_board().is_none() => (
+                    "Which P1 is this?",
+                    "A P1 Air and a P1 AIO look the same over USB. Choose yours below: each has its own way to fpvOS, and nothing checks the choice for you.",
+                ),
+                Detected::StockOneOf(_) if self.ready_board().is_none() => (
                     "Which P1 is this?",
                     "This P1 on its stock firmware didn't say whether it is the air unit or a ground unit. Choose it below: each has its own fpvOS, and nothing checks the choice for you.",
                 ),
-                Detected::Stock(_) => (
+                Detected::Stock(_) | Detected::StockOneOf(_) => (
                     "Ready to install fpvOS",
                     "The app downloads the newest fpvOS for your unit, then installs it over USB. Stock stays on the other bank, so you can go back to it.",
                 ),
                 Detected::Bootloader => (
                     "Which unit is this?",
-                    "The unit is in its bootloader, which doesn't say what it is. Choose it below.",
+                    "The unit is in its bootloader, which doesn't say what it is. Choose it below. A P1 AIO is not installed from here, but its kernel log can be read and stock brought back.",
                 ),
                 Detected::Fpvos => match &self.probe {
                     Probe::None | Probe::Asking(_) => (
                         "Checking the unit",
                         "It runs fpvOS, or fpvOS's installer from an earlier attempt: the app is asking which.",
+                    ),
+                    Probe::Known(Ok(install::FpvosUnit::Installed { hardware, .. })) if install::STOCK_BANK.contains(&hardware.as_str()) => (
+                        "This unit runs fpvOS",
+                        "Update it with the fpvOS web flasher, or return it to stock here. Stock stays on its other bank.",
                     ),
                     Probe::Known(Ok(install::FpvosUnit::Installed { .. })) => (
                         "This unit already runs fpvOS",
@@ -1113,6 +1421,74 @@ impl FlasherCompanionApp {
             Phase::Failed(_) => (
                 "fpvOS wasn't installed",
                 "Nothing was written to the unit. Unplug it and its power, plug it back in, and try again.",
+            ),
+            Phase::Installed(_) | Phase::Returned(_) => self.aio_headline(),
+        }
+    }
+
+    fn aio_headline(&self) -> (&'static str, &'static str) {
+        if self.stock_return || matches!(self.phase, Phase::Returned(_)) {
+            return match &self.phase {
+                Phase::Running => ("Returning to stock", "Keep the unit plugged in until this finishes."),
+                Phase::Failed(_) => ("The return to stock stopped", "Read the message below, and send the log when you ask for help."),
+                _ => ("Your unit runs stock again", "fpvOS stays on its other bank, unused. You can unplug the unit."),
+            };
+        }
+        match (&self.phase, self.aio_mode) {
+            (Phase::Running, Some(Mode::Check)) => ("Checking your P1 AIO", "Nothing is written. Keep the AIO plugged in."),
+            (Phase::Running, Some(Mode::Select)) => ("Switching the AIO to fpvOS", "Keep the AIO plugged in until this finishes."),
+            (Phase::Running, Some(Mode::RamBoot)) => (
+                "Starting fpvOS from RAM",
+                "A test start: nothing is written to the AIO's flash, and stock stays selected. Keep the AIO plugged in.",
+            ),
+            (Phase::Running, Some(Mode::LoaderStock)) => ("Bringing stock back", "In the AIO's USB loader. Keep the AIO plugged in until this finishes."),
+            (Phase::Running, Some(Mode::LoaderLog)) => ("Reading the kernel's log", "From the AIO's USB loader; nothing is written. Keep the AIO plugged in."),
+            (Phase::Installed(Mode::RamBoot), _) => (
+                "fpvOS started from RAM",
+                "It runs with its files read from the spare bank. Stock is still selected: unplugging the AIO brings stock back. Save the log; then Return to stock can be tried from here, safely.",
+            ),
+            (Phase::Installed(Mode::LoaderStock), _) => (
+                "Stock is selected",
+                "fpvOS's boot record is erased, or was not there. Unplug the AIO and its power for five seconds: it starts stock.",
+            ),
+            (Phase::Installed(Mode::LoaderLog), _) => (
+                "The kernel's log is in the log",
+                "Save the log and send it. Unplug the AIO and its power for five seconds: it starts stock.",
+            ),
+            (Phase::Failed(_), Some(Mode::RamBoot)) => (
+                "The test start stopped",
+                "Nothing was written to the AIO's flash. Read the message below and save the log.",
+            ),
+            (Phase::Failed(_), Some(Mode::LoaderStock | Mode::LoaderLog)) => ("It stopped", "Read the message below and save the log before you unplug the AIO."),
+            (Phase::Running, _) => (
+                "Installing fpvOS on the spare bank",
+                "Keep the AIO plugged in until this finishes. Stock stays on its own bank.",
+            ),
+            (Phase::Installed(Mode::Check), _) => (
+                "Your P1 AIO is ready for fpvOS",
+                "Every check passed and nothing was written. Install fpvOS on its spare bank next.",
+            ),
+            (Phase::Installed(Mode::Bank1), _) if aio::switch_allowed() => (
+                "fpvOS is on the spare bank",
+                "Written and read back. Stock still boots. Switch the AIO to fpvOS when you're ready.",
+            ),
+            (Phase::Installed(Mode::Bank1), _) => ("fpvOS is on the spare bank", "Written and read back. Stock still boots as before."),
+            (Phase::Installed(Mode::Select), _) => (
+                "Your P1 AIO runs fpvOS",
+                "Unplug the AIO and its power, then plug it back in: it starts fpvOS. Stock stays on its other bank. To go back, open this app with the AIO on fpvOS: it offers Return to stock.",
+            ),
+            (Phase::Failed(_), Some(Mode::Select)) => ("The switch stopped", "Read the message below before you unplug the AIO."),
+            (Phase::Failed(_), _) => (
+                "The install stopped",
+                "Stock still boots: its own bank was not touched. Unplug the AIO, plug it back in, and try again.",
+            ),
+            (Phase::Idle, _) if self.detected == Detected::Bootloader => (
+                "Your P1 AIO is in its USB loader",
+                "After a start of fpvOS that failed, or put there by hand. Its flash is not touched unless you bring stock back.",
+            ),
+            (Phase::Idle | Phase::Done { .. } | Phase::Returned(_), _) => (
+                "Install fpvOS on your P1 AIO",
+                "fpvOS goes onto the AIO's spare flash bank, over its USB cable. Stock stays on its own bank and keeps booting.",
             ),
         }
     }
@@ -1149,21 +1525,34 @@ impl FlasherCompanionApp {
                 Probe::Known(Ok(install::FpvosUnit::InstallerInMemory { .. })) => state_word(ui, "Installer in memory", WARN, false),
                 Probe::Known(Err(_)) => state_word(ui, "fpvOS or its installer", QUIET, false),
             },
+            (Phase::Running, _) if self.stock_return => state_word(ui, "Returning to stock", DATA, true),
+            (Phase::Running, _) if self.aio_mode == Some(Mode::RamBoot) && self.is_aio() => state_word(ui, "Test start from RAM", DATA, true),
+            (Phase::Running, _) if matches!(self.aio_mode, Some(Mode::LoaderStock | Mode::LoaderLog)) && self.is_aio() => {
+                state_word(ui, "In the USB loader", DATA, true)
+            }
             (Phase::Running, _) => state_word(ui, "Installing", DATA, true),
             (Phase::Done { dry_run: false }, _) => state_word(ui, "fpvOS installed", ACCENT, false),
             (Phase::Done { dry_run: true }, _) => state_word(ui, "Dry run done", ACCENT, false),
+            (Phase::Installed(Mode::Check), _) => state_word(ui, "Checks passed", ACCENT, false),
+            (Phase::Installed(Mode::Bank1), _) => state_word(ui, "fpvOS on spare bank", ACCENT, false),
+            (Phase::Installed(Mode::Select), _) => state_word(ui, "fpvOS installed", ACCENT, false),
+            (Phase::Installed(Mode::RamBoot), _) => state_word(ui, "fpvOS running from RAM", ACCENT, false),
+            (Phase::Installed(Mode::LoaderStock), _) => state_word(ui, "Stock selected", ACCENT, false),
+            (Phase::Installed(Mode::LoaderLog), _) => state_word(ui, "Log read", ACCENT, false),
+            (Phase::Returned(_), _) => state_word(ui, "Stock firmware", ACCENT, false),
             (Phase::Failed(_), _) if self.resume_install => state_word(ui, "Waiting", WARN, false),
             (Phase::Failed(_), _) => state_word(ui, "Stopped", ERROR, false),
         }
         ui.add_space(2.0);
         // A stock P1 is named once the user has said which it is.
         let shown = shown.or(match (&self.phase, self.detected) {
-            (Phase::Idle, Detected::StockOneOf(_) | Detected::Bootloader) => self.ready_board(),
+            (Phase::Idle, Detected::Stock(_) | Detected::StockOneOf(_) | Detected::Bootloader) => self.ready_board(),
             _ => None,
         });
         let name = match (shown, &self.phase, self.detected) {
             (Some(Board::P1Gnd), _, _) if self.unit_pick.is_some() => self.unit_pick.map(|u| u.name).unwrap_or(""),
             (Some(b), _, _) => b.label(),
+            (None, Phase::Idle, Detected::Stock(Board::P1Air)) => "BETAFPV P1 Air or P1 AIO",
             (None, Phase::Idle, Detected::StockOneOf(_)) => "BETAFPV P1",
             (None, Phase::Idle, Detected::Bootloader) => "Unknown unit",
             (None, Phase::Idle, Detected::Fpvos) => match &self.probe {
@@ -1176,15 +1565,11 @@ impl FlasherCompanionApp {
         let known = shown.is_some() || matches!((&self.phase, &self.probe), (Phase::Idle, Probe::Known(Ok(_))));
         ui.label(strong(name, 21.0, if known { TEXT } else { QUIET }));
 
-        let choices: &[Board] = match self.detected {
-            Detected::Bootloader => &Board::ALL,
-            Detected::StockOneOf(list) => list,
-            _ => &[],
-        };
+        let choices = self.options();
         if matches!(self.phase, Phase::Idle) && !choices.is_empty() {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                for &b in choices {
+                for b in choices {
                     let look = if self.ready_board() == Some(b) { Look::Solid } else { Look::Outline };
                     if button(ui, b.label(), look, true, None) {
                         self.board_pick = Some(b);
@@ -1204,13 +1589,32 @@ impl FlasherCompanionApp {
             let (progress, eta, winusb, detail) = (self.progress, self.eta, self.winusb.clone(), self.detail.clone());
             let since = self.stage_start.unwrap_or_else(Instant::now);
             for (stage, mark) in self.steps.clone() {
-                step_row(ui, mark, stage_label(stage), |ui| {
+                // the P1 AIO's loader steps reuse the P1's stages under their own names
+                let label = match (self.aio_mode.filter(|_| self.run_board == Some(Board::P1Aio)), stage) {
+                    (Some(Mode::RamBoot), Stage::Run(Step::Send)) => "Send fpvOS's image to compare",
+                    (Some(Mode::RamBoot), Stage::Run(Step::Check)) => "Check the AIO and its spare bank",
+                    (Some(Mode::RamBoot), Stage::Run(Step::Reboot)) => "Restart the AIO into its USB loader",
+                    (Some(_), Stage::Run(Step::Verify)) => "Check the loader",
+                    (Some(Mode::RamBoot), Stage::Run(Step::Load)) => "Load fpvOS into memory",
+                    (Some(Mode::RamBoot), Stage::Run(Step::Boot)) => "Start fpvOS and wait for it on USB",
+                    (Some(Mode::LoaderLog), Stage::Run(Step::Load)) => "Read the kernel's log",
+                    (Some(Mode::LoaderStock), Stage::Run(Step::Switch)) => "Erase fpvOS's boot record",
+                    _ => stage_label(stage),
+                };
+                step_row(ui, mark, label, |ui| {
                     if let Some(d) = stage_detail(stage) {
                         ui.label(body(d, 13.5, QUIET));
                     }
                     // Where the unit says nothing of its progress (the P1
                     // installer goes from 0 to done), show that it goes on.
-                    let unknown = matches!(stage, Stage::Run(Step::Boot) | Stage::Install | Stage::Restart)
+                    let unknown = matches!(
+                        stage,
+                        Stage::Run(Step::Boot | Step::Connect | Step::Check | Step::Write | Step::Switch)
+                            | Stage::Install
+                            | Stage::Restart
+                            | Stage::Stock
+                            | Stage::StockRestart
+                    )
                         && progress.map(|f| f <= 0.0).unwrap_or(true);
                     if unknown {
                         ui.add_space(2.0);
@@ -1263,6 +1667,26 @@ impl FlasherCompanionApp {
                     }
                 }
             }
+            Phase::Idle if self.ready_board() == Some(Board::P1Aio) => {
+                ui.add_space(20.0);
+                self.aio_start(ui, ctx);
+            }
+            Phase::Installed(mode) => {
+                let mode = *mode;
+                ui.add_space(20.0);
+                self.aio_done(ui, ctx, mode);
+            }
+            Phase::Returned(message) => {
+                ui.add_space(8.0);
+                let message = message.clone();
+                note_box(ui, ACCENT, |ui| {
+                    ui.label(body(&message, 14.0, TEXT));
+                });
+                ui.add_space(16.0);
+                if button(ui, "Done", Look::Outline, true, full) {
+                    self.reset();
+                }
+            }
             Phase::Idle => {
                 ui.add_space(20.0);
                 if self.detected == Detected::Fpvos {
@@ -1275,14 +1699,45 @@ impl FlasherCompanionApp {
                                 ui.label(body(format!("It runs fpvOS {version}."), 13.5, QUIET));
                                 ui.add_space(10.0);
                             }
+                            let stock_board = self.fpvos_stock_bank();
+                            let aio = stock_board.is_some();
+                            if aio && self.confirm_stock {
+                                note_box(ui, WARN, |ui| {
+                                    ui.label(caps("Return it to stock?", 12.0, WARN));
+                                    ui.label(body(
+                                        "fpvOS checks that stock's bank is intact, selects it and restarts the unit on stock. fpvOS stays on its other bank, unused.",
+                                        13.5,
+                                        TEXT,
+                                    ));
+                                });
+                                ui.add_space(10.0);
+                                let half = Some((ui.available_width() - 10.0) / 2.0);
+                                let mut go = false;
+                                ui.horizontal(|ui| {
+                                    if button(ui, "Cancel", Look::Outline, true, half) {
+                                        self.confirm_stock = false;
+                                    }
+                                    go = button(ui, "Yes, return to stock", Look::Solid, true, half);
+                                });
+                                if let (true, Some(b)) = (go, stock_board) {
+                                    self.start_stock(ctx, b);
+                                }
+                                return;
+                            }
                             if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
-                                engine::open_url(FLASHER_URL);
+                                engine::open_url(&crate::page::flasher_url());
+                            }
+                            if aio {
+                                ui.add_space(10.0);
+                                if button(ui, "Return to stock", Look::Outline, true, full) {
+                                    self.confirm_stock = true;
+                                }
                             }
                         }
                         Probe::Known(Err(e)) => {
                             let e = e.clone();
                             if button(ui, "Open the fpvOS web flasher", Look::Outline, true, full) {
-                                engine::open_url(FLASHER_URL);
+                                engine::open_url(&crate::page::flasher_url());
                             }
                             ui.add_space(6.0);
                             ui.label(body(format!("The app could not ask it: {e}"), 12.5, QUIET));
@@ -1299,7 +1754,7 @@ impl FlasherCompanionApp {
                     }
                 }
                 let hint = match self.detected {
-                    Detected::Bootloader | Detected::StockOneOf(_) if board.is_none() => Some("Choose the unit above to continue."),
+                    _ if board.is_none() && !self.options().is_empty() => Some("Choose the unit above to continue."),
                     _ if board == Some(Board::P1Gnd) && self.unit_pick.is_none() => Some("Choose which one it is above to continue."),
                     Detected::None => None,
                     _ if cfg!(target_os = "macos") => {
@@ -1325,7 +1780,7 @@ impl FlasherCompanionApp {
                 });
                 ui.add_space(16.0);
                 if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
-                    engine::open_url(FLASHER_URL);
+                    engine::open_url(&crate::page::flasher_url());
                 }
                 ui.add_space(8.0);
                 if link(ui, "Install on another unit", QUIET) {
@@ -1351,7 +1806,12 @@ impl FlasherCompanionApp {
             Phase::Failed(_) => {
                 ui.add_space(20.0);
                 if button(ui, "Try again", Look::Solid, true, full) {
+                    // the AIO stays chosen, and what was typed for it
+                    let aio = self.run_board == Some(Board::P1Aio);
                     self.reset();
+                    if aio {
+                        self.board_pick = Some(Board::P1Aio);
+                    }
                 }
                 ui.add_space(8.0);
                 if link(ui, "Copy the log for a bug report", DATA) {
@@ -1367,6 +1827,10 @@ impl FlasherCompanionApp {
 
     fn footer(&mut self, ui: &mut egui::Ui) {
         let note = match &self.phase {
+            _ if self.stock_return || matches!(self.phase, Phase::Returned(_)) => {
+                Some("Only which bank starts changes: stock's bank and fpvOS's are left as they are.")
+            }
+            _ if self.is_aio() => Some("Stock stays on its own flash bank and keeps booting until you switch."),
             Phase::Idle if self.detected == Detected::Fpvos => None,
             Phase::Running if self.wrote => {
                 Some("Keep the unit plugged in and powered: fpvOS goes on the bank stock is not on, so stock stays on the other one.")
@@ -1383,14 +1847,25 @@ impl FlasherCompanionApp {
             if link(ui, label, QUIET) {
                 self.show_log = !self.show_log;
             }
-            if self.show_log && !self.log.is_empty() {
+            if !self.log.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if link(ui, "Copy", DATA) {
-                        ui.ctx().copy_text(self.log.join("\n"));
+                    if link(ui, "Save the log", DATA) {
+                        self.save_log();
+                        self.show_log = true;
+                    }
+                    if self.show_log {
+                        ui.add_space(14.0);
+                        if link(ui, "Copy", DATA) {
+                            ui.ctx().copy_text(self.log.join("\n"));
+                        }
                     }
                 });
             }
         });
+        if let Some(path) = &self.log_file {
+            ui.add_space(4.0);
+            ui.label(body(format!("Log saved as {}", path.display()), 12.5, QUIET));
+        }
         if self.show_log {
             ui.add_space(6.0);
             egui::Frame::none()
@@ -1413,6 +1888,238 @@ impl FlasherCompanionApp {
                             }
                         });
                 });
+        }
+    }
+}
+
+// ---- The P1 AIO ---------------------------------------------------------------
+
+impl FlasherCompanionApp {
+    /// The password for stock's SSH: what was typed, else the built-in one.
+    fn aio_pw(&self) -> String {
+        match aio::built_in_password() {
+            Some(p) if self.aio_password.is_empty() => p.to_string(),
+            _ => self.aio_password.clone(),
+        }
+    }
+
+    fn aio_ready(&self) -> bool {
+        !self.aio_pw().is_empty()
+    }
+
+    /// Stock's root password (unless built in) and the install.
+    fn aio_start(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let full = Some(ui.available_width());
+        if self.detected == Detected::Bootloader {
+            self.aio_loader(ui, ctx);
+            return;
+        }
+        // A release build carries stock's password (aio::built_in_password):
+        // it asks only when told to, or once a unit has refused that one. An
+        // empty field still means the built-in one.
+        let mut enter = false;
+        let built_in = aio::built_in_password().is_some();
+        if !built_in || self.aio_other_password {
+            ui.label(caps(if built_in { "Another root password for stock" } else { "Stock's root password" }, 12.0, QUIET));
+            ui.add_space(2.0);
+            let edit = egui::TextEdit::singleline(&mut self.aio_password)
+                .password(true)
+                .hint_text("The root password of BETAFPV's firmware")
+                .font(FontId::new(15.0, FontFamily::Proportional))
+                .margin(vec2(10.0, 9.0))
+                .desired_width(f32::INFINITY);
+            let resp = ui.add(edit);
+            enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.label(body("It lets the app reach the AIO's stock firmware over USB. Used for this, never saved.", 12.5, QUIET));
+            ui.add_space(14.0);
+        }
+        let ready = self.aio_ready();
+        if button(ui, "Install fpvOS", Look::Solid, ready, full) || (enter && ready) {
+            self.start_aio(ctx, Mode::Bank1);
+            return;
+        }
+        ui.add_space(8.0);
+        if link(ui, "Check only  (writes nothing)", if ready { DATA } else { FAINT }) && ready {
+            self.start_aio(ctx, Mode::Check);
+            return;
+        }
+        ui.add_space(6.0);
+        if link(ui, "Test start from RAM  (after an install; writes nothing)", if ready { DATA } else { FAINT }) && ready {
+            self.start_aio(ctx, Mode::RamBoot);
+            return;
+        }
+        if built_in && !self.aio_other_password {
+            ui.add_space(6.0);
+            if link(ui, "Use another password for stock", DATA) {
+                self.aio_other_password = true;
+            }
+        }
+        if cfg!(target_os = "windows") {
+            ui.add_space(4.0);
+            ui.label(body("The first time, Windows asks to install a USB driver for the AIO's network.", 13.5, QUIET));
+        }
+        self.aio_restore_row(ui, ctx);
+    }
+
+    /// The AIO is in its USB loader (after a failed start, or put there): what
+    /// can be done from it. Both steps first verify it is the AIO's loader.
+    fn aio_loader(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let full = Some(ui.available_width());
+        ui.label(body(
+            "The unit is in its USB loader. If it is a P1 AIO that did not start fpvOS, read the kernel's log first, then bring stock back.",
+            13.5,
+            TEXT,
+        ));
+        ui.add_space(12.0);
+        if !self.confirm_switch {
+            if button(ui, "Read the kernel's log  (writes nothing)", Look::Solid, true, full) {
+                self.start_aio(ctx, Mode::LoaderLog);
+                return;
+            }
+            ui.add_space(8.0);
+            if button(ui, "Back to stock", Look::Outline, true, full) {
+                self.confirm_switch = true;
+            }
+            ui.add_space(6.0);
+            ui.label(body("Or unplug the AIO and its power for five seconds: it starts whatever is selected.", 12.5, QUIET));
+        } else {
+            note_box(ui, WARN, |ui| {
+                ui.label(caps("Erase fpvOS's boot record?", 12.0, WARN));
+                ui.label(body(
+                    "The loader erases the flash's last 64 KiB, which hold only that record, and reads it back. The AIO then starts stock. fpvOS stays on its spare bank. Nothing is erased if the record is not there.",
+                    13.5,
+                    TEXT,
+                ));
+            });
+            ui.add_space(10.0);
+            let half = Some((ui.available_width() - 10.0) / 2.0);
+            let mut go = false;
+            ui.horizontal(|ui| {
+                if button(ui, "Cancel", Look::Outline, true, half) {
+                    self.confirm_switch = false;
+                }
+                go = button(ui, "Yes, back to stock", Look::Solid, true, half);
+            });
+            if go {
+                self.start_aio(ctx, Mode::LoaderStock);
+            }
+        }
+    }
+
+    /// After a step: what comes next.
+    fn aio_done(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, mode: Mode) {
+        let full = Some(ui.available_width());
+        match mode {
+            Mode::Check => {
+                let ready = self.aio_ready();
+                if button(ui, "Install fpvOS", Look::Solid, ready, full) {
+                    self.start_aio(ctx, Mode::Bank1);
+                    return;
+                }
+            }
+            Mode::Bank1 if aio::switch_allowed() => {
+                if !self.confirm_switch {
+                    if button(ui, "Test start from RAM  (writes nothing)", Look::Outline, self.aio_ready(), full) {
+                        self.start_aio(ctx, Mode::RamBoot);
+                        return;
+                    }
+                    ui.add_space(8.0);
+                    if button(ui, "Switch to fpvOS", Look::Solid, self.aio_ready(), full) {
+                        self.confirm_switch = true;
+                    }
+                } else {
+                    note_box(ui, WARN, |ui| {
+                        ui.label(caps("Switch the AIO to fpvOS?", 12.0, WARN));
+                        ui.label(body(
+                            "From the next power cycle the AIO starts fpvOS instead of stock. Stock stays on its own bank. If fpvOS does not come up on USB, the way back may need the serial console.",
+                            13.5,
+                            TEXT,
+                        ));
+                    });
+                    ui.add_space(10.0);
+                    let half = Some((ui.available_width() - 10.0) / 2.0);
+                    let mut go = false;
+                    ui.horizontal(|ui| {
+                        if button(ui, "Cancel", Look::Outline, true, half) {
+                            self.confirm_switch = false;
+                        }
+                        go = button(ui, "Yes, switch", Look::Solid, true, half);
+                    });
+                    if go {
+                        self.start_aio(ctx, Mode::Select);
+                        return;
+                    }
+                }
+            }
+            Mode::Bank1 => {
+                if button(ui, "Test start from RAM  (writes nothing)", Look::Solid, self.aio_ready(), full) {
+                    self.start_aio(ctx, Mode::RamBoot);
+                    return;
+                }
+                ui.add_space(10.0);
+                note_box(ui, DATA, |ui| {
+                    ui.label(body(
+                        "Switching the AIO to fpvOS comes once it has been proven on a unit. Until then the AIO keeps starting stock, with fpvOS ready on its spare bank.",
+                        13.5,
+                        TEXT,
+                    ));
+                });
+            }
+            Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => {
+                if button(ui, "Done", Look::Solid, true, full) {
+                    self.reset();
+                }
+                return;
+            }
+            Mode::Select => {
+                if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
+                    engine::open_url(&crate::page::flasher_url());
+                }
+                ui.add_space(8.0);
+                if link(ui, "Done", QUIET) {
+                    self.reset();
+                }
+                return;
+            }
+        }
+        if !self.confirm_switch {
+            ui.add_space(8.0);
+            if link(ui, "Done", QUIET) {
+                self.reset();
+                return;
+            }
+        }
+        self.aio_restore_row(ui, ctx);
+    }
+
+    /// Windows: give stock's network back to Windows' own driver, for anyone
+    /// who reaches stock with other tools (OpenSSH).
+    fn aio_restore_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !cfg!(target_os = "windows") {
+            return;
+        }
+        ui.add_space(14.0);
+        hline(ui);
+        ui.add_space(10.0);
+        if self.restore_rx.is_some() {
+            state_word(ui, "Waiting for the Windows prompt", DATA, true);
+        } else if link(ui, "Give the AIO's network back to Windows", QUIET) {
+            self.start_restore(ctx);
+        }
+        ui.label(body(
+            "For tools that reach stock over its network (ssh). This app then asks for its driver again next time.",
+            12.5,
+            FAINT,
+        ));
+        if let Some(r) = &self.restore_msg {
+            ui.add_space(6.0);
+            let (tint, text) = match r {
+                Ok(m) => (ACCENT, m.to_string()),
+                Err(e) => (ERROR, e.clone()),
+            };
+            note_box(ui, tint, |ui| {
+                ui.label(body(text, 13.5, TEXT));
+            });
         }
     }
 }
@@ -1561,6 +2268,106 @@ impl FlasherCompanionApp {
                 }
                 self.log_file = Some(std::path::PathBuf::from("C:\\Users\\pilot\\Downloads\\fpvOS-Flasher-Companion-20261127-050122.log"));
             }
+            "aio-pick" => self.detected = Detected::Stock(Board::P1Air),
+            "aio-fpvos" | "aio-stock-confirm" | "p1-fpvos" => {
+                self.detected = Detected::Fpvos;
+                let hardware = if which == "p1-fpvos" { "P1_SKY" } else { "P1_AIO" };
+                self.probe = Probe::Known(Ok(install::FpvosUnit::Installed { hardware: hardware.into(), version: "2026.11.beta1".into() }));
+                self.confirm_stock = which == "aio-stock-confirm";
+            }
+            "aio-stocking" => {
+                self.phase = Phase::Running;
+                self.run_board = Some(Board::P1Aio);
+                self.stock_return = true;
+                self.steps = vec![(Stage::Stock, Done), (Stage::StockRestart, Active)];
+                self.detail = "Restarting on stock".into();
+                self.stage_start = Instant::now().checked_sub(Duration::from_secs(9));
+                self.log = vec!["  0.0s  fpvOS Flasher Companion 0.1.1 on windows x86_64, BETAFPV P1 AIO back to stock".into()];
+            }
+            "aio-stocked" => {
+                self.run_board = Some(Board::P1Aio);
+                self.stock_return = true;
+                self.phase = Phase::Returned("The unit is back on its stock firmware. fpvOS stays on its other bank, unused.".into());
+                self.log = vec!["  0.0s  fpvOS Flasher Companion 0.1.1 on windows x86_64, BETAFPV P1 AIO back to stock".into()];
+                self.log_file = Some(std::path::PathBuf::from("C:\\Users\\pilot\\Downloads\\fpvOS-Flasher-Companion-20261130-210122.log"));
+            }
+            "aio-ready" => {
+                self.detected = Detected::Stock(Board::P1Air);
+                self.board_pick = Some(Board::P1Aio);
+                self.aio_password = "password".into();
+            }
+            "aio-sending" | "aio-writing" => {
+                self.phase = Phase::Running;
+                self.run_board = Some(Board::P1Aio);
+                self.aio_mode = Some(Mode::Bank1);
+                self.log = vec![
+                    "fpvOS Flasher Companion 0.1.1 on windows x86_64, BETAFPV P1 AIO install step \"bank1\"".into(),
+                    "P1 AIO install bundle: 5765120 bytes".into(),
+                    "Connecting to the AIO over USB...".into(),
+                    "Connected (host key SHA256 3f1a…).".into(),
+                ];
+                let aio = |m: &[Mark]| -> Vec<(Stage, Mark)> {
+                    [Connect, Send, Check, Write].into_iter().map(Stage::Run).zip(m.iter().copied()).collect()
+                };
+                if which == "aio-sending" {
+                    self.steps = aio(&[Done, Active, Pending, Pending]);
+                    self.progress = Some(0.42);
+                } else {
+                    self.steps = aio(&[Done, Done, Done, Active]);
+                    self.detail = "writing rootfs.squashfs to userapp1".into();
+                    self.stage_start = Instant::now().checked_sub(Duration::from_secs(40));
+                }
+            }
+            "aio-checked" | "aio-written" | "aio-switch" | "aio-switched" => {
+                self.run_board = Some(Board::P1Aio);
+                self.aio_password = "password".into();
+                let mode = match which {
+                    "aio-checked" => Mode::Check,
+                    "aio-switched" => Mode::Select,
+                    _ => Mode::Bank1,
+                };
+                self.aio_mode = Some(mode);
+                self.phase = Phase::Installed(mode);
+                if which == "aio-switch" {
+                    aio::allow_switch();
+                    self.confirm_switch = true;
+                }
+            }
+            "aio-loader" | "aio-loader-confirm" => {
+                self.detected = Detected::Bootloader;
+                self.board_pick = Some(Board::P1Aio);
+                self.confirm_switch = which == "aio-loader-confirm";
+            }
+            "aio-ramboot" => {
+                self.phase = Phase::Running;
+                self.run_board = Some(Board::P1Aio);
+                self.aio_mode = Some(Mode::RamBoot);
+                self.steps = [Connect, Send, Check, Reboot, Verify, Load, Boot]
+                    .into_iter()
+                    .map(Stage::Run)
+                    .zip([Done, Done, Done, Done, Done, Active, Pending])
+                    .collect();
+                self.progress = Some(0.6);
+            }
+            "aio-rambooted" | "aio-loader-stocked" | "aio-loader-logged" => {
+                self.run_board = Some(Board::P1Aio);
+                let mode = match which {
+                    "aio-rambooted" => Mode::RamBoot,
+                    "aio-loader-stocked" => Mode::LoaderStock,
+                    _ => Mode::LoaderLog,
+                };
+                self.aio_mode = Some(mode);
+                self.phase = Phase::Installed(mode);
+            }
+            "aio-failed" => {
+                self.run_board = Some(Board::P1Aio);
+                self.aio_mode = Some(Mode::Bank1);
+                self.steps = vec![(Stage::Run(Connect), Done), (Stage::Run(Send), Done), (Stage::Run(Check), Failed), (Stage::Run(Write), Pending)];
+                self.phase = Phase::Failed(
+                    "The installer stopped: flash layout differs from stock 2.1.2's (/proc/mtd). Nothing was written.".into(),
+                );
+                self.show_log = true;
+            }
             other => return Err(format!("unknown --demo state: {other}")),
         }
         Ok(())
@@ -1634,6 +2441,49 @@ fn dark_title_bar(cc: &eframe::CreationContext<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn app(d: Detected, pick: Option<Board>) -> FlasherCompanionApp {
+        let mut a = FlasherCompanionApp::new(false, None);
+        a.detected = d;
+        a.board_pick = pick;
+        a
+    }
+
+    #[test]
+    fn a_stock_p1_air_may_be_an_aio_and_the_user_says() {
+        // Same over USB: both offered, nothing ready until one is chosen.
+        let a = app(Detected::Stock(Board::P1Air), None);
+        assert!(a.options() == vec![Board::P1Air, Board::P1Aio]);
+        assert!(a.ready_board().is_none() && !a.is_aio());
+        let a = app(Detected::Stock(Board::P1Air), Some(Board::P1Aio));
+        assert!(a.ready_board() == Some(Board::P1Aio) && a.is_aio());
+        let a = app(Detected::Stock(Board::P1Air), Some(Board::P1Air));
+        assert!(a.ready_board() == Some(Board::P1Air) && !a.is_aio());
+        // A pick that is not on offer counts for nothing.
+        let a = app(Detected::Stock(Board::P1Air), Some(Board::P1Gnd));
+        assert!(a.ready_board().is_none());
+    }
+
+    #[test]
+    fn units_that_say_what_they_are_need_no_choice() {
+        for b in [Board::SteadyDigital, Board::P1Gnd] {
+            let a = app(Detected::Stock(b), None);
+            assert!(a.options().is_empty() && a.ready_board() == Some(b));
+        }
+        // An unknown P1 may be any of them; the AIO is not offered for a
+        // unit on fpvOS (the web flasher's), and in the bootloader only for
+        // its loader steps.
+        let a = app(Detected::StockOneOf(&Board::STOCK_P1), None);
+        assert!(a.options().contains(&Board::P1Aio));
+        // a unit in its loader may be a P1 AIO too (its kernel log, its way back
+        // to stock); choosing it shows the loader's own steps, never an install
+        assert!(app(Detected::Bootloader, None).options().contains(&Board::P1Aio));
+        assert!(app(Detected::Bootloader, Some(Board::P1Aio)).is_aio());
+        assert!(app(Detected::Fpvos, Some(Board::P1Aio)).ready_board().is_none());
+        assert!(app(Detected::None, Some(Board::P1Aio)).ready_board().is_none());
+    }
+
     #[test]
     fn utc_now_is_a_plain_date_and_time() {
         let now = super::utc_now();

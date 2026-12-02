@@ -124,8 +124,10 @@ pub struct Plan {
     pub unit: Option<&'static Unit>,
     /// A local bundle; else the newest one in the catalog.
     pub file: Option<std::path::PathBuf>,
-    /// The flasher page whose catalog to read (ends with '/').
-    pub flasher: String,
+    /// The flasher page whose catalog to read (ends with '/'); None: this
+    /// release's page, as the flasher's site names it (page.rs), else the one
+    /// its version names (engine::FLASHER_URL).
+    pub flasher: Option<String>,
 }
 
 // ---- Wire protocol --------------------------------------------------------
@@ -294,6 +296,23 @@ impl From<ReqErr> for String {
     }
 }
 
+/// What USB shows, for the log when a port is lost (the app sets it: aio.rs).
+pub static USB_REPORT: std::sync::OnceLock<fn() -> Vec<String>> = std::sync::OnceLock::new();
+
+/// A control reply: status 0 and the unit's text, or its reason.
+fn control_reply(cmd: u32, f: &Frame) -> Result<String, String> {
+    let detail = cstr(&f.payload, 4, 64);
+    if f.payload.len() != 68 {
+        return Err(format!("The unit's reply to {} was damaged ({} bytes).", cmd_name(cmd), f.payload.len()));
+    }
+    let status = i32_at(&f.payload, 0);
+    if status != 0 {
+        let why = if detail.is_empty() { "no reason given".to_string() } else { detail };
+        return Err(format!("fpvOS refused {} (status {status}): {why}.", cmd_name(cmd)));
+    }
+    Ok(detail)
+}
+
 struct Session {
     port: Box<dyn Port>,
     name: String,
@@ -358,16 +377,7 @@ impl Session {
 
     fn control_within(&mut self, cmd: u32, payload: &[u8], timeout_ms: u64, retry_ms: u64) -> Result<String, String> {
         let f = self.request(cmd, payload, timeout_ms, retry_ms)?;
-        let detail = cstr(&f.payload, 4, 64);
-        if f.payload.len() != 68 {
-            return Err(format!("The unit's reply to {} was damaged ({} bytes).", cmd_name(cmd), f.payload.len()));
-        }
-        let status = i32_at(&f.payload, 0);
-        if status != 0 {
-            let why = if detail.is_empty() { "no reason given".to_string() } else { detail };
-            return Err(format!("fpvOS refused {} (status {status}): {why}.", cmd_name(cmd)));
-        }
-        Ok(detail)
+        control_reply(cmd, &f)
     }
 }
 
@@ -505,12 +515,20 @@ pub fn pick_release(catalog: &Json, catalog_url: &str, t: &Target, unit: Option<
 
 /// A download through the system's curl (in macOS, and in Windows 10 and
 /// later): no TLS stack in this app. Progress from the file as it grows.
-fn download(url: &str, size: Option<usize>, report: Report, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+/// `site_only`: the URL must be on the flasher's site (page::on_site), over
+/// https, and no redirect is followed, so nothing else is ever fetched.
+fn download(url: &str, size: Option<usize>, site_only: bool, report: Report, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    if site_only && !crate::page::on_site(url) {
+        return Err(format!("{url} is not on the fpvOS flasher's site ({}): not downloaded.", crate::page::SITE));
+    }
     let dir = std::env::temp_dir();
     let path = dir.join(format!("fpvos-flasher-companion-{}-{}.part", std::process::id(), crc32(url.as_bytes())));
     let _ = std::fs::remove_file(&path);
-    let mut child = std::process::Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "--connect-timeout", "20", "-o"])
+    let follow: &[&str] = if site_only { &["--proto", "=https"] } else { &["-L"] };
+    let mut curl = std::process::Command::new("curl");
+    let mut child = crate::engine::quiet(&mut curl)
+        .args(follow)
+        .args(["-fsS", "--retry", "3", "--connect-timeout", "20", "-o"])
         .arg(&path)
         .arg(url)
         .stdin(std::process::Stdio::null())
@@ -560,13 +578,37 @@ pub fn firmware(plan: &Plan, report: Report, cancel: &AtomicBool) -> Result<Bund
         let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
         return check_bundle(bytes, t, plan.unit);
     }
-    let mut catalog_url = format!("{}firmware/catalog.json", plan.flasher);
     report(Update::Progress(None, "Looking for the newest fpvOS release".into()));
+    // This release's page (plan.flasher None) in a build that names no page or
+    // catalog of its own: every catalog and image comes from the flasher's
+    // site, nowhere else.
+    let site_only = plan.flasher.is_none() && !crate::page::overridden();
     let read = |url: &str| -> Result<Json, String> {
-        let text = download(url, None, report, cancel)?;
+        let text = download(url, None, site_only, report, cancel)?;
         json::parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("The firmware list is damaged: {e}"))
     };
-    let mut catalog = read(&catalog_url)?;
+    // FPVOS_CATALOG_URL at build time: a test build's own catalog (a gist's),
+    // where its page publishes none; the page still opens as FLASHER_URL.
+    let (mut catalog_url, mut catalog) = match (option_env!("FPVOS_CATALOG_URL"), &plan.flasher) {
+        (Some(url), _) if !url.is_empty() => (url.to_string(), read(url)?),
+        (_, Some(page)) => {
+            let url = format!("{page}firmware/catalog.json");
+            let c = read(&url)?;
+            (url, c)
+        }
+        (_, None) => match crate::page::found() {
+            Ok(f) => {
+                log(format!("firmware: {} names {} for this release", crate::page::file_url(), f.page));
+                (f.catalog_url(), f.catalog.clone())
+            }
+            Err(why) => {
+                log(format!("firmware: {why}; this version's page, {}", crate::engine::FLASHER_URL));
+                let url = format!("{}firmware/catalog.json", crate::engine::FLASHER_URL);
+                let c = read(&url)?;
+                (url, c)
+            }
+        },
+    };
     if let Some(next) = catalog_pointer(&catalog, &catalog_url) {
         log(format!("firmware: {catalog_url} points at {next}"));
         catalog = read(&next)?;
@@ -576,7 +618,7 @@ pub fn firmware(plan: &Plan, report: Report, cancel: &AtomicBool) -> Result<Bund
     let r = pick_release(&catalog, &catalog_url, t, plan.unit)
         .ok_or_else(|| format!("{catalog_url} lists no fpvOS release{unit_name} yet."))?;
     log(format!("firmware: fpvOS {} from {} ({} bytes, md5 {})", r.release, r.url, r.size, r.md5));
-    let bytes = download(&r.url, Some(r.size), report, cancel)?;
+    let bytes = download(&r.url, Some(r.size), site_only, report, cancel)?;
     if bytes.len() != r.size || md5(&bytes) != r.md5 {
         return Err(format!("The downloaded firmware is not the one listed ({} bytes, md5 {}): try again.", bytes.len(), md5(&bytes)));
     }
@@ -686,7 +728,11 @@ pub enum FpvosUnit {
 }
 
 pub fn classify(info: &DeviceInfo) -> FpvosUnit {
-    let installed = info.firmware.len() == 64 && info.firmware.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    let installed = info.firmware.len() == 64 && info.firmware.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        // The P1 AIO has no installer in memory: its updater is installed
+        // fpvOS, which reports no bundle until its first update (one put on
+        // from stock carries no record of it).
+        || info.hardware == P1_AIO;
     if installed {
         FpvosUnit::Installed { hardware: info.hardware.clone(), version: info.sdk.clone() }
     } else {
@@ -714,6 +760,146 @@ pub fn probe() -> Result<FpvosUnit, String> {
         }
     }
     Err(last)
+}
+
+/// What fpvOS's updater calls the P1 AIO.
+pub const P1_AIO: &str = "P1_AIO";
+
+/// The boards whose fpvOS keeps stock on its other bank and switches back to
+/// it on the updater's "stock" request (the web flasher's stockReturn
+/// 'bank'): the P1 AIO and the P1 Air.
+pub const STOCK_BANK: [&str; 2] = [P1_AIO, "P1_SKY"];
+
+/// The unit running installed fpvOS with stock on its other bank, on its
+/// updater's port.
+fn find_stock_bank_unit(log: &dyn Fn(String)) -> Result<Session, String> {
+    let mut found = None;
+    let mut last = "No serial port of the unit was found: is it plugged in and running fpvOS?".to_string();
+    for name in serial::candidates() {
+        let port = match serial::open(&name) {
+            Ok(p) => p,
+            Err(e) => {
+                log(format!("stock: {name}: {e}"));
+                last = e;
+                continue;
+            }
+        };
+        let mut s = Session::new(port, &name);
+        match s.device_info(4000) {
+            Ok(info) => {
+                log(format!(
+                    "stock: {name}: {} (hw {}, sn {}), detail \"{}\", sdk \"{}\", firmware \"{}\", status {}",
+                    info.name, info.hardware, info.serial, info.detail, info.sdk, info.firmware, info.status
+                ));
+                // installed fpvOS only: an installer in memory (the P1 Air's
+                // recovery) goes back to stock by unplugging the unit
+                if info.name == "fpvOS updater" && STOCK_BANK.contains(&info.hardware.as_str()) && matches!(classify(&info), FpvosUnit::Installed { .. }) {
+                    found = Some(s);
+                    break;
+                }
+                last = format!("{name} is {} ({}), not a P1 AIO or P1 Air running fpvOS.", info.name, info.hardware);
+            }
+            Err(e) => {
+                let e = String::from(e);
+                log(format!("stock: {name}: {e}"));
+                last = e;
+            }
+        }
+    }
+    found.ok_or(last)
+}
+
+/// A unit on fpvOS back to stock (a STOCK_BANK board: the P1 AIO, the P1
+/// Air): its updater's "stock" request, which checks stock's bank is intact,
+/// selects it and restarts; then the unit is awaited until `on_stock` says it is
+/// back on stock's USB. Every answer goes to the log. Ok: what to tell the
+/// user.
+pub fn return_to_stock(report: Report, on_stock: &dyn Fn() -> bool) -> Result<String, String> {
+    let log = |s: String| report(Update::Log(s));
+    report(Update::Step(Step::Connect));
+    report(Update::Progress(None, "Looking for the unit's fpvOS updater".into()));
+    let mut unit = Some(find_stock_bank_unit(&log)?);
+    report(Update::Progress(None, "fpvOS checks stock's bank and selects it".into()));
+    // The unit checks stock's bank and selects it (the AIO erases 20 KiB of
+    // NOR) before it answers, then restarts. An answer lost as it restarts
+    // is no refusal: stock may already be selected, so watch for it.
+    let mut resets = 0;
+    loop {
+    let Some(s) = unit.as_mut() else { break };
+    match s.request(CMD_REBOOT, &reboot_payload("stock"), 60_000, 0) {
+        Ok(f) => {
+            let (status, detail) = (i32_at(&f.payload, 0), cstr(&f.payload, 4, 64));
+            if f.payload.len() != 68 {
+                log(format!("stock: a damaged answer ({} bytes): watching for stock", f.payload.len()));
+            } else if status != 0 {
+                let why = if detail.is_empty() { "no reason given".to_string() } else { detail };
+                log(format!("stock: refused (status {status}): {why}"));
+                return Err(format!(
+                    "fpvOS did not return the unit to stock: {why}. Unplug it and plug it back in: it starts fpvOS again, unless that message says stock may start. Send the log."
+                ));
+            } else {
+                log(format!("stock: {detail}"));
+            }
+        }
+        Err(ReqErr::Other(e)) => {
+            log(format!("stock: {e}"));
+            return Err(format!("{e} Nothing was changed: the unit still runs fpvOS."));
+        }
+        // The port was lost under the request: either it reset (seen on
+        // Windows at first contact) and the unit never got it, or the unit
+        // is already restarting. A unit that answers again as fpvOS is asked
+        // again (asking twice is harmless); one that stays away is watched.
+        Err(ReqErr::Lost(e)) if resets < 3 => {
+            resets += 1;
+            log(format!("stock: the port was lost ({e}); looking for the unit again (attempt {resets})"));
+            for line in USB_REPORT.get().map(|f| f()).unwrap_or_default() {
+                log(format!("stock: {line}"));
+            }
+            // the lost port's handle would keep its name from coming back
+            unit = None;
+            let quiet = |_: String| {};
+            let until = Instant::now() + Duration::from_secs(8);
+            let again = loop {
+                std::thread::sleep(Duration::from_millis(1500));
+                match find_stock_bank_unit(&quiet) {
+                    Ok(s) => break Some(s),
+                    Err(_) if Instant::now() < until => {}
+                    Err(_) => break None,
+                }
+            };
+            match again {
+                Some(found) => {
+                    log("stock: the unit still runs fpvOS: asking again".into());
+                    unit = Some(found);
+                    continue;
+                }
+                None => log("stock: the unit did not come back as fpvOS: it may be restarting; watching for stock".into()),
+            }
+        }
+        Err(ReqErr::Lost(e)) | Err(ReqErr::Timeout(e)) => {
+            log(format!("stock: no answer ({e}): the unit may be restarting; watching for stock"));
+        }
+    }
+    break;
+    }
+    report(Update::Step(Step::Restart));
+    report(Update::Progress(None, "Restarting on stock".into()));
+    if let Some(mut s) = unit {
+        if let Err(e) = wait_gone(&mut s, Duration::from_secs(30)) {
+            log(format!("stock: {e}"));
+        }
+    }
+    // stock's own USB functions (1d6b:0101), as detection sees them
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        if on_stock() {
+            log("stock: the unit is back on its stock firmware's USB".into());
+            return Ok("The unit is back on its stock firmware. fpvOS stays on its other bank, unused.".into());
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+    log("stock: stock's USB did not appear within 2 minutes".into());
+    Err("Stock's USB did not appear within 2 minutes of the request. Unplug the unit and plug it back in: if it starts stock, it went back; if it starts fpvOS, nothing was changed. Send the log either way.".into())
 }
 
 /// Until the unit's port is gone (it restarts), at most `within`.
@@ -750,20 +936,48 @@ pub fn install(plan: &Plan, bundle: &Bundle, report: Report, cancel: &AtomicBool
 
     report(Update::Step(Step::Connect));
     report(Update::Progress(None, "Waiting for the unit's installer".into()));
-    let (mut s, _) = find_unit(t, Duration::from_secs(90), report, cancel)?;
-    // Update mode: the recovery is in it from the start; installed fpvOS
-    // restarts into it.
-    let detail = s.control(CMD_REBOOT, &reboot_payload("clean"))?;
-    let info = if detail.starts_with("rebooting into ") {
-        log(format!("connect: {detail}"));
-        report(Update::Progress(None, "Restarting into update mode".into()));
-        wait_gone(&mut s, Duration::from_secs(30))?;
+    // The installer's port can answer once and then reset while the unit is
+    // still starting (seen on Windows: the first write after the greeting
+    // failed with error 31). Nothing has been sent yet, so find it again.
+    let first_contact = Instant::now() + Duration::from_secs(120);
+    let mut resets = 0;
+    let (mut s, info) = loop {
+        let (mut s, _) = find_unit(t, Duration::from_secs(90), report, cancel)?;
+        // Update mode: the recovery is in it from the start; installed fpvOS
+        // restarts into it.
+        let lost = match s.request(CMD_REBOOT, &reboot_payload("clean"), 30_000, 0) {
+            Ok(f) => {
+                let detail = control_reply(CMD_REBOOT, &f)?;
+                if detail.starts_with("rebooting into ") {
+                    log(format!("connect: {detail}"));
+                    report(Update::Progress(None, "Restarting into update mode".into()));
+                    wait_gone(&mut s, Duration::from_secs(30))?;
+                    drop(s);
+                    break find_unit(t, Duration::from_secs(120), report, cancel)?;
+                }
+                match s.device_info(15_000) {
+                    Ok(info) => break (s, info),
+                    Err(ReqErr::Lost(e)) => e,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(ReqErr::Lost(e)) => e,
+            Err(e) => return Err(e.into()),
+        };
+        let name = s.name.clone();
         drop(s);
-        let (s2, info) = find_unit(t, Duration::from_secs(120), report, cancel)?;
-        s = s2;
-        info
-    } else {
-        s.device_info(15_000)?
+        resets += 1;
+        log(format!("connect: {name} was lost before anything was sent ({lost}); attempt {resets}, looking for the installer again"));
+        for line in USB_REPORT.get().map(|f| f()).unwrap_or_default() {
+            log(format!("connect: {line}"));
+        }
+        if Instant::now() >= first_contact || resets >= 6 {
+            return Err(format!(
+                "The unit's installer keeps dropping off USB: {lost} Nothing was sent to it. Unplug it and its power, plug it straight into the computer (no hub), and start again."
+            ));
+        }
+        report(Update::Progress(None, "The unit's USB link reset: reconnecting".into()));
+        std::thread::sleep(Duration::from_millis(1500));
     };
     if info.detail != "clean RAM mode" {
         return Err(format!("The unit is not in update mode: it says \"{}\".", info.detail));
@@ -951,6 +1165,19 @@ mod tests {
         assert_eq!(classify(&info), FpvosUnit::Installed { hardware: "P1_GND".into(), version: "2026.11.beta1".into() });
         info.firmware = "731B2A2C".into();
         assert!(matches!(classify(&info), FpvosUnit::InstallerInMemory { .. }));
+        // The P1 AIO runs installed fpvOS even before its first update
+        // records a bundle: there is no installer in memory on it.
+        info.hardware = P1_AIO.into();
+        info.firmware = "fpvOS unsigned development updates".into();
+        assert!(matches!(classify(&info), FpvosUnit::Installed { .. }));
+    }
+
+    #[test]
+    fn the_stock_request_is_the_web_flashers() {
+        // REBOOT with "stock" in a 32-byte field, as fpvOS_flasher's stockReturn 'bank'
+        let mut want = b"stock".to_vec();
+        want.resize(32, 0);
+        assert_eq!(reboot_payload("stock"), want);
     }
 
     #[test]
@@ -1084,7 +1311,7 @@ mod tests {
         )
         .unwrap();
         let gnd = target("p1-gnd").unwrap();
-        let plan = Plan { target: gnd, unit: gnd.unit("vrx"), file: None, flasher: format!("file://{}/", page.display()) };
+        let plan = Plan { target: gnd, unit: gnd.unit("vrx"), file: None, flasher: Some(format!("file://{}/", page.display())) };
         let report = |u: Update| {
             if let Update::Log(s) = u {
                 println!("{s}");

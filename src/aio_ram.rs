@@ -1,0 +1,837 @@
+//! The P1 AIO through stock's U-Boot USB loader (1d6b:0100): start the fpvOS
+//! that is on its spare bank from RAM, read the kernel log after a failed
+//! start, and erase fpvOS's boot record so stock boots again.
+//!
+//! A port of the AIO RAM kit's `aio-ram.py` (its `diagnose --dtb flash --root
+//! flash --go`, `crashlog` and `stock`), which has run on a unit: the same
+//! frames, the same U-Boot commands in the same order. The RAM start sends no
+//! flash command; back-to-stock sends `sf probe`, `sf read` and one `sf
+//! erase` of the flash's last 64 KiB, which hold nothing but that record.
+//!
+//! The sequences are written against `Uboot`, so a small U-Boot stand-in
+//! (tests) checks every command line they build.
+
+use crate::loader::{DTB_ADDR, KERNEL_ADDR, SCRATCH};
+
+/// What the sequences need of the loader.
+pub trait Uboot {
+    /// One U-Boot command, at most 15 characters.
+    fn command(&mut self, text: &str) -> Result<(), String>;
+    fn read(&mut self, addr: u64, size: usize) -> Result<Vec<u8>, String>;
+    /// Set the four-byte scratch word results are fetched through.
+    fn poke(&mut self, word: [u8; 4]) -> Result<(), String>;
+    /// Put an image in RAM and check it there (U-Boot's crc32).
+    fn load(&mut self, name: &str, addr: u64, data: &[u8]) -> Result<(), String>;
+}
+
+type Log<'a> = &'a dyn Fn(String);
+
+/// The installed unit's kernel line (its device tree's, as the SPL completes
+/// it), less `mtdparts=`, which this kernel does not use: no initrd, the root
+/// is the squashfs on userapp1.
+pub const FLASH_ROOT_ARGS: &str =
+    "console=ttyS0,1152000 earlycon loglevel=4 mem=128M clk_ignore_unused root=/dev/mtdblock17 rootfstype=squashfs rootwait ro";
+
+/// The boot-request word (0x0a106138): 3 asks the SPL for this loader. The
+/// kernel's boot guard counts failed boots in it and sends the third in a row
+/// here; presetting 0x202 makes a first crash or hang come back to the loader,
+/// where the dead kernel's log is still in RAM. A power cycle clears it.
+const BOOT_WORD: &str = "a106138";
+const TRAP: &str = "mw a106138 202";
+
+/// Where `bootm loados` unpacks the kernel.
+const IMAGE_ADDR: u64 = 0x2020_0000;
+/// printk's buffer (`__log_buf`), 128 KiB.
+const LOG_LEN: usize = 0x2_0000;
+
+/// The kernel being started, as `bootm loados` must leave it at IMAGE_ADDR:
+/// its length and CRC-32, worked out from the kernel itself (its LZ4 frame).
+pub struct Unpacked {
+    pub len: usize,
+    pub crc: u32,
+    /// The arm64 Image header's size in memory, bss included.
+    pub image_size: u64,
+}
+
+impl Unpacked {
+    pub fn of(kernel: &[u8]) -> Result<Unpacked, String> {
+        let payload = u32::from_be_bytes([kernel[0x4c], kernel[0x4d], kernel[0x4e], kernel[0x4f]]) as usize;
+        let lz4 = kernel.get(0x80..0x80 + payload).ok_or("The kernel is truncated.")?;
+        let image = crate::lz4::unframe(lz4).map_err(|e| format!("The kernel cannot be unpacked: {e}."))?;
+        if image.len() < 64 || &image[56..60] != b"ARM\x64" {
+            return Err("The kernel is not an arm64 Linux image.".into());
+        }
+        let image_size = u64::from_le_bytes(image[16..24].try_into().unwrap());
+        Ok(Unpacked { len: image.len(), crc: crate::hash::crc32(&image), image_size })
+    }
+
+    /// Where its printk buffer is, for the kernels whose System.map this app
+    /// has seen: kernels alike in length and size in memory have the same
+    /// layout (a new build of the same source differs only in its version
+    /// string). Reading the wrong place only shows no log.
+    pub fn log_addr(&self) -> Option<u64> {
+        KNOWN_LOGS.iter().find(|k| (k.0, k.1) == (self.len, self.image_size)).map(|k| IMAGE_ADDR + k.2)
+    }
+}
+
+/// (Image length, Image size in memory, `__log_buf` - `_text`) from
+/// System.map: fpvOS's p1-aio kernel 6.18.36 of 2026-11-30 and 2026-12-01
+/// (the p1-aio branch at 172ae455).
+const KNOWN_LOGS: &[(usize, u64, u64)] = &[(7_780_452, 0x7c_0000, 0x77_68f8)];
+
+/// fpvOS's boot record: the GPT's backup record, in the flash's last 0x5000
+/// bytes. The last 64 KiB hold nothing else, and a 64 KiB erase suits either
+/// sector size U-Boot may use for this NOR.
+const TAIL_OFF: u64 = 0x1ff_0000;
+const TAIL_LEN: usize = 0x1_0000;
+const TAIL_RAM: u64 = 0x24c0_0000;
+const RECORD_OFF: usize = 0xb000;
+
+fn run(u: &mut dyn Uboot, list: &[&str]) -> Result<(), String> {
+    list.iter().try_for_each(|c| u.command(c))
+}
+
+/// A long value, built up in 15-character commands.
+fn set_words(u: &mut dyn Uboot, var: &str, text: &str) -> Result<(), String> {
+    let mut first = true;
+    for word in text.split_whitespace() {
+        let mut pieces = vec![&word[..word.len().min(6)]];
+        let mut i = 6;
+        while i < word.len() {
+            pieces.push(&word[i..(i + 5).min(word.len())]);
+            i += 5;
+        }
+        for (n, piece) in pieces.iter().enumerate() {
+            if first {
+                u.command(&format!("set {var} {piece}"))?;
+                first = false;
+            } else if n == 0 {
+                u.command(&format!("set {var} ${var} {piece}"))?;
+            } else {
+                u.command(&format!("set {var} ${{{var}}}{piece}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// U-Boot's return code of the command just run (`$?`), fetched through RAM.
+fn status(u: &mut dyn Uboot) -> Result<u32, String> {
+    u.poke([0xee; 4])?;
+    u.command(&format!("mw {SCRATCH:x} $?"))?;
+    let b = u.read(SCRATCH, 4)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn boot_word(u: &mut dyn Uboot) -> Result<u32, String> {
+    u.poke([0xee; 4])?;
+    run(u, &[&format!("set b {BOOT_WORD}"), &format!("set c {SCRATCH:x}"), "cp.l $b $c 1"])?;
+    let b = u.read(SCRATCH, 4)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// U-Boot's crc32 of `len` bytes at `$<var>` (already set), big-endian as it
+/// stores it. The scratch word is zeroed first so an earlier value cannot pass.
+fn crc_at(u: &mut dyn Uboot, var: &str, len: usize) -> Result<u32, String> {
+    u.poke([0; 4])?;
+    run(u, &[&format!("set s {len:x}"), &format!("set c {SCRATCH:x}"), &format!("crc32 ${var} $s $c")])?;
+    let b = u.read(SCRATCH, 4)?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn checked(u: &mut dyn Uboot, cmd: &str, what: &str, log: Log) -> Result<(), String> {
+    log(format!("U-Boot: {what}"));
+    u.command(cmd)?;
+    let rc = status(u)?;
+    if rc != 0 {
+        let silent = if rc == 0xeeee_eeee { " (the command channel did not answer)" } else { "" };
+        return Err(format!("\"{what}\" failed in U-Boot (return code {rc:#x}){silent}. Nothing was written to the flash. Unplug the AIO for five seconds: it starts stock."));
+    }
+    Ok(())
+}
+
+/// Load the kernel and device tree, set the installed unit's kernel line, and
+/// run `bootm` one stage at a time, checking each; then set the crash trap
+/// and start the kernel. Sends no flash command.
+pub fn start_from_ram(u: &mut dyn Uboot, kernel: &[u8], dtb: &[u8], log: Log) -> Result<(), String> {
+    let unpacked = Unpacked::of(kernel)?;
+    u.load("kernel", KERNEL_ADDR, kernel)?;
+    u.load("device tree", DTB_ADDR, dtb)?;
+    // The kernel line, then fdt_high, initrd_high and bootm_boot_mode, then
+    // the addresses: kernel, no initrd ("-"), device tree.
+    set_words(u, "x", FLASH_ROOT_ARGS)?;
+    run(
+        u,
+        &[
+            "set bootargs $x",
+            "set H ffffffff", "set H $H$H", "set fdt_high $H",
+            "set A setenv", "set i initrd_hi", "set c $A $i", "set c ${c}gh $H", "run c",
+            "set B bootm_", "set C boot_", "set D mode", "set E nosec",
+            "set c $A $B$C", "set c $c$D $E", "run c",
+            "set a 24400000", "set r -", "set f 22080000",
+        ],
+    )?;
+    log(format!("boot-request word before bootm: {:#x}", boot_word(u)?));
+    // "bootm start <kernel> <initrd> <dtb>" is over the 15-character frame:
+    // built in a variable and run. Every bootm call on this U-Boot checks the
+    // "OTRA" word at its first address, sub-commands too.
+    run(u, &["set k bootm", "set k $k start", "set k $k $a $r", "set k $k $f", "set i ramdisk", "set j bootm $i", "set j $j $a"])?;
+    checked(u, "run k", "bootm start $a $r $f", log)?;
+    checked(u, "bootm loados $a", "bootm loados $a", log)?;
+    u.command(&format!("set d {IMAGE_ADDR:x}"))?;
+    let got = crc_at(u, "d", unpacked.len)?;
+    if got != unpacked.crc {
+        return Err(format!("The kernel did not unpack correctly in RAM (checksum {got:08x}, expected {:08x}).", unpacked.crc) + concat!(" Nothing was started. Unplug the AIO for five seconds: it starts stock."));
+    }
+    log(format!("the kernel unpacked correctly at {IMAGE_ADDR:#x}"));
+    checked(u, "run j", "bootm ramdisk $a", log)?;
+    checked(u, "bootm fdt $a", "bootm fdt $a", log)?;
+    checked(u, "bootm prep $a", "bootm prep $a", log)?;
+    if u.read(DTB_ADDR, 4)? != [0xd0, 0x0d, 0xfe, 0xed] {
+        return Err("No device tree at its address after \"bootm prep\". Nothing was started. Unplug the AIO for five seconds: it starts stock.".into());
+    }
+    log(format!("boot-request word after prep: {:#x}", boot_word(u)?));
+    u.command(TRAP)?;
+    log(format!("crash trap set; boot-request word now {:#x} (0x202 expected)", boot_word(u)?));
+    log("starting the kernel (bootm go)".into());
+    u.command("bootm go $a")
+}
+
+/// What the flash's last 64 KiB hold.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Tail {
+    Blank,
+    Record,
+    Other,
+}
+
+/// Read the flash's last 64 KiB into RAM with U-Boot's `sf read`; say what is
+/// there. Needs `sf probe` first.
+fn tail_state(u: &mut dyn Uboot) -> Result<Tail, String> {
+    run(
+        u,
+        &[
+            &format!("set d {TAIL_RAM:x}"), "mw.l $d 0 4000", &format!("set o {TAIL_OFF:x}"), &format!("set l {TAIL_LEN:x}"),
+            "set k sf read", "set k $k $d $o", "set k $k $l", "run k",
+        ],
+    )?;
+    let rc = status(u)?;
+    if rc != 0 {
+        return Err(format!("\"sf read\" failed in U-Boot (return code {rc:#x}). Nothing was erased."));
+    }
+    let blank = crate::hash::crc32(&vec![0xff; TAIL_LEN]);
+    let lead = crate::hash::crc32(&vec![0xff; RECORD_OFF + 0xe00]);
+    if crc_at(u, "d", TAIL_LEN)? == blank {
+        return Ok(Tail::Blank);
+    }
+    if crc_at(u, "d", RECORD_OFF + 0xe00)? == lead && u.read(TAIL_RAM + TAIL_LEN as u64 - 0x200, 8)? == b"EFI PART" {
+        return Ok(Tail::Record);
+    }
+    Ok(Tail::Other)
+}
+
+/// From the loader: erase fpvOS's boot record, so the SPL boots stock's bank.
+/// `check` only reports. Ok: what is now true, for the user.
+pub fn back_to_stock(u: &mut dyn Uboot, check: bool, log: Log) -> Result<&'static str, String> {
+    u.command("sf probe")?;
+    let rc = status(u)?;
+    if rc != 0 {
+        return Err(format!("\"sf probe\" failed in U-Boot (return code {rc:#x}). Nothing was erased."));
+    }
+    match tail_state(u)? {
+        Tail::Blank => {
+            log("the end of the flash is erased: no fpvOS boot record".into());
+            return Ok("The AIO has no fpvOS boot record: it already starts stock. Unplug it for five seconds.");
+        }
+        Tail::Other => {
+            return Err("The end of the flash holds something other than fpvOS's boot record: not erasing it. Send the log.".into())
+        }
+        Tail::Record => log("found fpvOS's boot record (the AIO starts fpvOS)".into()),
+    }
+    if check {
+        return Ok("The AIO has fpvOS's boot record: it starts fpvOS. Nothing was erased.");
+    }
+    log(format!("erasing the last 64 KiB of the flash ({TAIL_OFF:#x}, {TAIL_LEN:#x})"));
+    u.command("sf erase $o $l")?;
+    std::thread::sleep(ERASE_WAIT);
+    let rc = status(u)?;
+    if rc != 0 {
+        return Err(format!("\"sf erase\" failed in U-Boot (return code {rc:#x}). Run it again; the log says what the flash holds."));
+    }
+    if tail_state(u)? != Tail::Blank {
+        return Err("fpvOS's boot record does not read back erased. Run it again.".into());
+    }
+    log("erased and read back blank".into());
+    Ok("fpvOS's boot record is erased. Unplug the AIO for five seconds: it starts stock.")
+}
+
+#[cfg(not(test))]
+const ERASE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const ERASE_WAIT: std::time::Duration = std::time::Duration::from_millis(0);
+
+/// printk's buffer is records of text between binary ids: the printable runs.
+fn text_of(raw: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut run = Vec::new();
+    for &b in raw.iter().chain(std::iter::once(&0)) {
+        if (32..127).contains(&b) || b == 9 {
+            run.push(b);
+        } else {
+            if run.len() >= 4 {
+                lines.push(String::from_utf8_lossy(&run).into_owned());
+            }
+            run.clear();
+        }
+    }
+    lines
+}
+
+/// After a failed start caught by the trap: the dead kernel's log, still in
+/// RAM. `progress(done, total)` as it is read (128 KiB, slowly).
+pub fn crash_log(u: &mut dyn Uboot, log_addr: u64, mut progress: impl FnMut(usize, usize)) -> Result<Vec<String>, String> {
+    let mut raw = Vec::with_capacity(LOG_LEN);
+    while raw.len() < LOG_LEN {
+        let n = (LOG_LEN - raw.len()).min(15 * 256);
+        raw.extend(u.read(log_addr + raw.len() as u64, n)?);
+        progress(raw.len(), LOG_LEN);
+    }
+    Ok(text_of(&raw))
+}
+
+/// A file of the install bundle (a ustar archive), by its name's end.
+pub(crate) fn tar_file<'a>(tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let mut at = 0;
+    while at + 512 <= tar.len() {
+        let h = &tar[at..at + 512];
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        let entry = std::str::from_utf8(&h[..100]).ok()?.trim_end_matches('\0');
+        let size = usize::from_str_radix(std::str::from_utf8(&h[124..135]).ok()?.trim_matches(|c| c == '\0' || c == ' '), 8).ok()?;
+        let data = tar.get(at + 512..at + 512 + size)?;
+        if entry.ends_with(&format!("/{name}")) && h[156] == b'0' {
+            return Some(data);
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    None
+}
+
+/// The kernel and device tree the install bundle carries, without the 0xff
+/// padding the flash install adds: `kernel.img` as the build makes it (an
+/// "OTRA" header, a uImage, rounded up to 512 bytes) and the tree at its own
+/// length.
+pub fn images(bundle: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let bad = |what: &str| format!("The install bundle has no usable {what}.");
+    let k = tar_file(bundle, "kernel.img").ok_or_else(|| bad("kernel"))?;
+    if k.len() < 0x80 || &k[..4] != b"OTRA" || k[0x40..0x44] != [0x27, 0x05, 0x19, 0x56] {
+        return Err(bad("kernel"));
+    }
+    let payload = u32::from_be_bytes([k[0x4c], k[0x4d], k[0x4e], k[0x4f]]) as usize;
+    let len = (0x80 + payload).div_ceil(512) * 512;
+    let kernel = k.get(..len).ok_or_else(|| bad("kernel"))?;
+    let d = tar_file(bundle, "betafpv-p1-aio.dtb").ok_or_else(|| bad("device tree"))?;
+    if d.len() < 8 || d[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+        return Err(bad("device tree"));
+    }
+    let len = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
+    let dtb = d.get(..len).ok_or_else(|| bad("device tree"))?;
+    Ok((kernel, dtb))
+}
+
+// ---- the real loader --------------------------------------------------------
+
+use crate::aio::Mode;
+use crate::engine::{Detected, Report, Step, Update};
+use crate::loader::Loader;
+use std::time::{Duration, Instant};
+
+struct Real<'a> {
+    link: &'a Loader,
+    report: &'a Report<'a>,
+}
+
+impl Uboot for Real<'_> {
+    fn command(&mut self, text: &str) -> Result<(), String> {
+        self.link.commands(&[text])
+    }
+    fn read(&mut self, addr: u64, size: usize) -> Result<Vec<u8>, String> {
+        self.link.peek(addr, size)
+    }
+    fn poke(&mut self, word: [u8; 4]) -> Result<(), String> {
+        self.link.poke_scratch(word)
+    }
+    fn load(&mut self, name: &str, addr: u64, data: &[u8]) -> Result<(), String> {
+        let report = self.report;
+        report(Update::Status(format!("Loading the {name} into RAM ({} bytes)…", data.len())));
+        let crc = crate::hash::crc32(data);
+        let progress = |done: usize, total: usize| report(Update::Progress { name: name.to_string(), done, total });
+        match self.link.load_image(addr, data, crc, progress) {
+            // Several frames in flight is the fast way; one at a time is the
+            // way the RAM kit has loaded this unit. RAM only: trying again is free.
+            Err(e) if e.to_lowercase().contains("checksum mismatch") => {
+                report(Update::Status(format!("{name}: {e} Loading it again, one frame at a time…")));
+                self.link.load_image_sync(addr, data, crc, progress)?;
+            }
+            other => other?,
+        }
+        report(Update::Status(format!("{name}: verified on-device (CRC32 {crc:08x}).")));
+        Ok(())
+    }
+}
+
+/// Wait for the AIO's USB loader, open it and verify it is stock 2.1.2's.
+fn open_loader(reboot_sent: bool, report: &Report) -> Result<Loader, String> {
+    let mut link = Loader::new()?;
+    // 15 bytes a frame both ways, as the RAM kit drives this loader
+    link.set_chunks(15, Some(15));
+    link.set_candidates(&[&crate::loader::AIO]);
+    report(Update::Status("Waiting for the AIO's USB loader (1d6b:0100)…".into()));
+    crate::engine::loader_ready(&mut link, reboot_sent, report)?;
+    report(Update::Step(Step::Verify));
+    report(Update::Status("Verifying the loader…".into()));
+    link.verify(crate::hash::sha256).map_err(|e| format!("{e} (Only a P1 AIO's stock 2.1.2 loader is driven here; nothing was written.)"))?;
+    report(Update::Status(format!("Loader verified: the {} one (4 fingerprints + dispatch table).", link.layout().family)));
+    Ok(link)
+}
+
+/// How a RAM start ended, from what USB shows afterwards.
+enum Seen {
+    Fpvos,
+    Loader,
+    Stock,
+    Nothing,
+}
+
+/// How long fpvOS gets to appear on USB after the kernel is started.
+const START_WAIT: Duration = Duration::from_secs(180);
+
+fn watch(report: &Report) -> Seen {
+    let start = Instant::now();
+    let mut gone = false;
+    let mut last_said = 0;
+    while start.elapsed() < START_WAIT {
+        // the loader stays listed for a moment after "bootm go"
+        let settled = gone || start.elapsed() > Duration::from_secs(10);
+        match crate::engine::detect() {
+            Detected::Fpvos => return Seen::Fpvos,
+            Detected::Bootloader if settled => return Seen::Loader,
+            Detected::Stock(_) | Detected::StockOneOf(_) if settled => return Seen::Stock,
+            Detected::None => gone = true,
+            _ => {}
+        }
+        let secs = start.elapsed().as_secs();
+        if secs >= last_said + 15 {
+            last_said = secs;
+            report(Update::Status(format!("{secs} s: nothing on USB yet (fpvOS takes a while to start)")));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Seen::Nothing
+}
+
+/// Read the dead kernel's log from the loader into the app's log.
+fn read_crash_log(link: &Loader, kernel: &Unpacked, report: &Report) -> Result<usize, String> {
+    let at = kernel.log_addr().ok_or(
+        "this app does not know where this fpvOS kernel keeps its log (a kernel newer than the app): \
+         a newer Flasher Companion reads it",
+    )?;
+    report(Update::Status("Reading the kernel's log from RAM (128 KiB, about a minute)…".into()));
+    let mut u = Real { link, report };
+    let lines = crash_log(&mut u, at, |done, total| report(Update::Progress { name: "kernel log".into(), done, total }))?;
+    if !lines.iter().any(|l| l.contains("Linux version") || l.contains("Booting Linux")) {
+        report(Update::Status("No Linux boot messages in it: the kernel printed nothing, or RAM did not survive the reset.".into()));
+    }
+    for l in &lines {
+        report(Update::Status(format!("kernel: {l}")));
+    }
+    Ok(lines.len())
+}
+
+const TO_STOCK: &str = "Unplug the AIO and its power for five seconds: it starts stock.";
+
+fn ram_boot(password: &str, report: &Report) -> Result<String, String> {
+    let made = crate::aio::session_bundle(report)?;
+    let bundle = &made.tar[..];
+    let (kernel, dtb) = images(bundle)?;
+    let unpacked = Unpacked::of(kernel)?;
+    let total = bundle.len();
+    crate::aio::enter_loader(password, bundle, &mut |n| crate::aio::report_note(n, total, report))?;
+    report(Update::Step(Step::Reboot));
+    let link = open_loader(true, report)?;
+    report(Update::Step(Step::Load));
+    let log = |s: String| report(Update::Status(s));
+    start_from_ram(&mut Real { link: &link, report }, kernel, dtb, &log)
+        .map_err(|e| if e.contains("Unplug") { e } else { format!("{e} Nothing was written to the flash. {TO_STOCK}") })?;
+    drop(link);
+    report(Update::Step(Step::Boot));
+    report(Update::Status("The kernel is started. Watching USB for fpvOS (up to 3 minutes)…".into()));
+    match watch(report) {
+        Seen::Fpvos => {
+            report(Update::Status("fpvOS is on USB (1d6b:0104).".into()));
+            // its updater, on its serial port: the same one Return to stock uses
+            let mut last = String::new();
+            for _ in 0..15 {
+                match crate::install::probe() {
+                    Ok(unit) => {
+                        report(Update::Status(format!("fpvOS's updater answers: {unit:?}")));
+                        return Ok("fpvOS started from RAM with its files read from the spare bank. Stock is still selected: a power cycle starts stock.".into());
+                    }
+                    Err(e) => last = e,
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            report(Update::Status(format!("fpvOS's updater did not answer on its serial port: {last}")));
+            Ok("fpvOS started from RAM and is on USB, but its updater did not answer on its serial port (see the log). Stock is still selected: a power cycle starts stock.".into())
+        }
+        Seen::Loader => {
+            report(Update::Status("The USB loader came back: fpvOS crashed or hung, and the trap caught it.".into()));
+            let n = open_loader(false, report).and_then(|link| read_crash_log(&link, &unpacked, report));
+            Err(match n {
+                Ok(n) => format!("fpvOS did not start: its kernel log ({n} lines) is in this log. Save the log and send it. {TO_STOCK}"),
+                Err(e) => format!("fpvOS did not start, and its kernel log could not be read ({e}). Save the log and send it. {TO_STOCK}"),
+            })
+        }
+        Seen::Stock => Err("The AIO came back on stock: fpvOS's kernel reset without tripping the trap. Nothing was changed. Save the log and send it.".into()),
+        Seen::Nothing => Err(format!("Nothing appeared on USB within 3 minutes of starting fpvOS. Nothing was written to the flash. Save the log and send it. {TO_STOCK}")),
+    }
+}
+
+fn loader_stock(report: &Report) -> Result<String, String> {
+    let link = open_loader(false, report)?;
+    report(Update::Step(Step::Switch));
+    let log = |s: String| report(Update::Status(s));
+    back_to_stock(&mut Real { link: &link, report }, false, &log).map(String::from)
+}
+
+fn loader_log(report: &Report) -> Result<String, String> {
+    // the kernel that was started: this session's bundle, else the release
+    // the catalog offers (the one a RAM start from this app would have used)
+    let made = crate::aio::session_bundle(report)?;
+    let unpacked = Unpacked::of(images(&made.tar)?.0)?;
+    let link = open_loader(false, report)?;
+    report(Update::Step(Step::Load));
+    let n = read_crash_log(&link, &unpacked, report)?;
+    Ok(format!("The kernel's log ({n} lines) is in this log: save it and send it. {TO_STOCK}"))
+}
+
+/// The window's run of one loader step, reported as `Update`s.
+pub fn run_gui(password: &str, mode: Mode, report: &Report) -> bool {
+    let result = match mode {
+        Mode::RamBoot => ram_boot(password, report),
+        Mode::LoaderStock => loader_stock(report),
+        Mode::LoaderLog => loader_log(report),
+        _ => Err("internal: not a loader step".into()),
+    };
+    match result {
+        Ok(said) => {
+            report(Update::Status(said));
+            report(Update::Installed(mode));
+            true
+        }
+        Err(e) => {
+            report(Update::Failed(e));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A stand-in for the loader's U-Boot: its environment and `$` expansion,
+    /// RAM, and the commands the sequences use. Every command is checked to
+    /// fit the 15-character frame; an unknown one fails the test.
+    struct Sim {
+        env: HashMap<String, String>,
+        ram: HashMap<u64, u8>,
+        flash_tail: Vec<u8>,
+        last_rc: u32,
+        boot_word: u32,
+        log: Vec<String>,
+        fail: Option<&'static str>,
+        probed: bool,
+        /// The kernel's unpacked length and CRC-32, as `bootm loados` leaves it.
+        image: Option<(usize, u32)>,
+    }
+
+    impl Sim {
+        fn new() -> Sim {
+            Sim { env: HashMap::new(), ram: HashMap::new(), flash_tail: vec![0xff; TAIL_LEN], last_rc: 0, boot_word: 0, log: Vec::new(), fail: None, probed: false, image: None }
+        }
+        fn expand(&self, s: &str) -> String {
+            let (mut out, b, mut i) = (String::new(), s.as_bytes(), 0);
+            while i < b.len() {
+                if b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                    let end = s[i..].find('}').unwrap() + i;
+                    out += self.env.get(&s[i + 2..end]).map(String::as_str).unwrap_or("");
+                    i = end + 1;
+                } else if b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'?' {
+                    out += &format!("{:x}", self.last_rc);
+                    i += 2;
+                } else if b[i] == b'$' {
+                    let mut j = i + 1;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                        j += 1;
+                    }
+                    out += self.env.get(&s[i + 1..j]).map(String::as_str).unwrap_or("");
+                    i = j;
+                } else {
+                    out.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            out
+        }
+        fn bytes(&self, addr: u64, n: usize) -> Vec<u8> {
+            (0..n as u64).map(|i| *self.ram.get(&(addr + i)).unwrap_or(&0)).collect()
+        }
+        fn store(&mut self, addr: u64, data: &[u8]) {
+            for (i, b) in data.iter().enumerate() {
+                self.ram.insert(addr + i as u64, *b);
+            }
+        }
+        fn hex(s: &str) -> u64 {
+            u64::from_str_radix(s, 16).unwrap_or_else(|_| panic!("not hex: {s:?}"))
+        }
+        fn exec(&mut self, line: &str) {
+            let line = self.expand(line);
+            self.log.push(line.clone());
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let rc = match w.as_slice() {
+                ["set", var] => {
+                    self.env.remove(*var);
+                    0
+                }
+                ["set" | "setenv", var, rest @ ..] => {
+                    self.env.insert(var.to_string(), rest.join(" "));
+                    0
+                }
+                ["run", var] => {
+                    let body = self.env.get(*var).cloned().unwrap_or_else(|| panic!("run of unset {var}"));
+                    self.exec(&body);
+                    return;
+                }
+                ["crc32", a, n, to] => {
+                    // the unpacked kernel is not modelled: its checksum is the
+                    // kernel's own (Unpacked), unless the unpack is to fail
+                    let crc = if Self::hex(a) == IMAGE_ADDR && self.image.is_some_and(|(len, _)| len == Self::hex(n) as usize) {
+                        if self.fail == Some("unpack") { 1 } else { self.image.unwrap().1 }
+                    } else {
+                        crate::hash::crc32(&self.bytes(Self::hex(a), Self::hex(n) as usize))
+                    };
+                    self.store(Self::hex(to), &crc.to_be_bytes());
+                    0
+                }
+                ["mw", a, v] => {
+                    let (a, v) = (Self::hex(a), Self::hex(v) as u32);
+                    if a == 0x0a10_6138 {
+                        self.boot_word = v;
+                    } else {
+                        self.store(a, &v.to_le_bytes());
+                    }
+                    0
+                }
+                ["mw.l", a, v, n] => {
+                    let (a, v) = (Self::hex(a), Self::hex(v) as u32);
+                    for i in 0..Self::hex(n) {
+                        self.store(a + 4 * i, &v.to_le_bytes());
+                    }
+                    0
+                }
+                ["cp.l", from, to, "1"] => {
+                    assert_eq!(Self::hex(from), 0x0a10_6138);
+                    let v = self.boot_word;
+                    self.store(Self::hex(to), &v.to_le_bytes());
+                    0
+                }
+                ["bootm", "loados", a] => {
+                    assert_eq!(Self::hex(a), KERNEL_ADDR);
+                    0
+                }
+                ["bootm", sub @ ("start" | "ramdisk" | "fdt" | "prep" | "go"), a, ..] => {
+                    assert_eq!(Self::hex(a), KERNEL_ADDR, "{line}");
+                    assert_eq!(&self.bytes(KERNEL_ADDR, 4), b"OTRA");
+                    u32::from(self.fail == Some(*sub))
+                }
+                ["sf", "probe"] => {
+                    self.probed = true;
+                    0
+                }
+                ["sf", "read", to, off, len] => {
+                    assert!(self.probed);
+                    assert_eq!((Self::hex(off), Self::hex(len) as usize), (TAIL_OFF, TAIL_LEN));
+                    let t = self.flash_tail.clone();
+                    self.store(Self::hex(to), &t);
+                    0
+                }
+                ["sf", "erase", off, len] => {
+                    assert!(self.probed);
+                    assert_eq!((Self::hex(off), Self::hex(len) as usize), (TAIL_OFF, TAIL_LEN), "only the last 64 KiB may be erased");
+                    if self.fail != Some("erase") {
+                        self.flash_tail = vec![0xff; TAIL_LEN];
+                    }
+                    u32::from(self.fail == Some("erase"))
+                }
+                other => panic!("the stand-in does not know {other:?}"),
+            };
+            self.last_rc = rc;
+        }
+    }
+
+    impl Uboot for Sim {
+        fn command(&mut self, text: &str) -> Result<(), String> {
+            assert!(text.len() <= 15, "over the 15-character frame: {text:?}");
+            self.exec(text);
+            Ok(())
+        }
+        fn read(&mut self, addr: u64, size: usize) -> Result<Vec<u8>, String> {
+            Ok(self.bytes(addr, size))
+        }
+        fn poke(&mut self, word: [u8; 4]) -> Result<(), String> {
+            self.store(SCRATCH, &word);
+            Ok(())
+        }
+        fn load(&mut self, _name: &str, addr: u64, data: &[u8]) -> Result<(), String> {
+            self.store(addr, data);
+            Ok(())
+        }
+    }
+
+    fn quiet(_: String) {}
+
+    /// A kernel file (OTRA, uImage, an LZ4 frame of an arm64 Image) and a
+    /// tree, of the right shapes.
+    fn fake_images() -> (Vec<u8>, Vec<u8>) {
+        let mut image = vec![7u8; 300];
+        image[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        image[56..60].copy_from_slice(b"ARM\x64");
+        let mut lz4 = vec![0x04, 0x22, 0x4d, 0x18, 0x60, 0x70, 0x73];
+        lz4.extend((image.len() as u32 | 0x8000_0000).to_le_bytes());
+        lz4.extend(&image);
+        lz4.extend([0; 4]);
+        let mut k = vec![0u8; 0x80];
+        k[..4].copy_from_slice(b"OTRA");
+        k[0x40..0x44].copy_from_slice(&[0x27, 0x05, 0x19, 0x56]);
+        k[0x4c..0x50].copy_from_slice(&(lz4.len() as u32).to_be_bytes());
+        k.extend(lz4);
+        k.resize(k.len().div_ceil(512) * 512, 0);
+        let mut d = vec![0u8; 64];
+        d[..4].copy_from_slice(&[0xd0, 0x0d, 0xfe, 0xed]);
+        d[4..8].copy_from_slice(&64u32.to_be_bytes());
+        (k, d)
+    }
+
+    #[test]
+    fn the_ram_start_builds_the_installed_units_boot() {
+        let (k, d) = fake_images();
+        let mut sim = Sim::new();
+        let u = Unpacked::of(&k).unwrap();
+        assert_eq!((u.len, u.image_size), (300, 0x1000));
+        sim.image = Some((u.len, u.crc));
+        start_from_ram(&mut sim, &k, &d, &quiet).unwrap();
+        // the kernel line, word for word, and the settings bootm needs
+        assert_eq!(sim.env["bootargs"], FLASH_ROOT_ARGS);
+        assert_eq!(sim.env["fdt_high"], "ffffffffffffffff");
+        assert_eq!(sim.env["initrd_high"], "ffffffffffffffff");
+        assert_eq!(sim.env["bootm_boot_mode"], "nosec");
+        // each bootm stage in order, on the kernel, no initrd, then go
+        let bootm: Vec<&String> = sim.log.iter().filter(|l| l.starts_with("bootm")).collect();
+        assert_eq!(
+            bootm,
+            ["bootm start 24400000 - 22080000", "bootm loados 24400000", "bootm ramdisk 24400000", "bootm fdt 24400000", "bootm prep 24400000", "bootm go 24400000"]
+        );
+        // the trap is set just before the start, and nothing touched the flash
+        assert_eq!(sim.boot_word, 0x202);
+        let go = sim.log.iter().position(|l| l.starts_with("bootm go")).unwrap();
+        assert!(sim.log[..go].iter().rposition(|l| l == "mw a106138 202").is_some());
+        assert!(!sim.log.iter().any(|l| l.starts_with("sf ")), "a RAM start sends no flash command");
+    }
+
+    #[test]
+    fn a_failed_stage_or_a_bad_unpack_starts_nothing() {
+        for fail in ["start", "ramdisk", "fdt", "prep", "unpack"] {
+            let (k, d) = fake_images();
+            let mut sim = Sim::new();
+            let u = Unpacked::of(&k).unwrap();
+            sim.image = Some((u.len, u.crc));
+            sim.fail = Some(fail);
+            let err = start_from_ram(&mut sim, &k, &d, &quiet).unwrap_err();
+            assert!(err.contains("Nothing was"), "{fail}: {err}");
+            assert!(!sim.log.iter().any(|l| l.starts_with("bootm go")), "{fail}: started anyway");
+            assert_eq!(sim.boot_word, 0, "{fail}: the trap was set");
+        }
+    }
+
+    fn record() -> Vec<u8> {
+        let mut t = vec![0xff; TAIL_LEN];
+        for b in &mut t[RECORD_OFF + 0xe00..] {
+            *b = 0x5a;
+        }
+        t[TAIL_LEN - 0x200..TAIL_LEN - 0x200 + 8].copy_from_slice(b"EFI PART");
+        t
+    }
+
+    #[test]
+    fn back_to_stock_erases_only_fpvos_boot_record() {
+        // the record is there: erased, read back blank
+        let mut sim = Sim::new();
+        sim.flash_tail = record();
+        let said = back_to_stock(&mut sim, false, &quiet).unwrap();
+        assert!(said.contains("erased") && sim.flash_tail.iter().all(|&b| b == 0xff));
+        assert_eq!(sim.log.iter().filter(|l| l.starts_with("sf erase")).count(), 1);
+        // check only: reported, nothing erased
+        let mut sim = Sim::new();
+        sim.flash_tail = record();
+        assert!(back_to_stock(&mut sim, true, &quiet).unwrap().contains("Nothing was erased"));
+        assert_eq!(sim.flash_tail, record());
+        // already blank: nothing to do, no erase sent
+        let mut sim = Sim::new();
+        assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("already starts stock"));
+        assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")));
+        // something else there: refused, no erase sent
+        let mut sim = Sim::new();
+        sim.flash_tail = vec![0x11; TAIL_LEN];
+        assert!(back_to_stock(&mut sim, false, &quiet).unwrap_err().contains("not erasing"));
+        assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")));
+        // the erase fails: said so, not reported as done
+        let mut sim = Sim::new();
+        sim.flash_tail = record();
+        sim.fail = Some("erase");
+        assert!(back_to_stock(&mut sim, false, &quiet).is_err());
+    }
+
+    #[test]
+    fn the_crash_log_is_the_printable_text() {
+        let mut sim = Sim::new();
+        let at = 0x2097_68f8;
+        sim.store(at + 10, b"Linux version 6.18\0\x01\x02Kernel panic - not syncing\0ab\0");
+        let lines = crash_log(&mut sim, at, |_, _| {}).unwrap();
+        assert_eq!(lines, ["Linux version 6.18", "Kernel panic - not syncing"]);
+    }
+
+    #[test]
+    fn the_log_is_found_only_for_a_kernel_this_app_knows() {
+        let known = Unpacked { len: 7_780_452, crc: 0, image_size: 0x7c_0000 };
+        assert_eq!(known.log_addr(), Some(0x2097_68f8));
+        assert_eq!(Unpacked { len: 7_780_456, ..known }.log_addr(), None);
+    }
+
+    /// A build's .fwu (FPVOS_AIO_FWU): its kernel unpacks, the log of a
+    /// kernel of this layout is known, and both fit the RAM windows.
+    #[test]
+    #[ignore]
+    fn a_builds_kernel_unpacks_and_its_log_is_known() {
+        let made = crate::aio_bundle::from_fwu(std::fs::read(std::env::var("FPVOS_AIO_FWU").unwrap()).unwrap()).unwrap();
+        let (kernel, dtb) = images(&made.tar).unwrap();
+        let u = Unpacked::of(kernel).unwrap();
+        println!("{} bytes, crc {:08x}, {:#x} in memory", u.len, u.crc, u.image_size);
+        assert!(u.log_addr().is_some(), "a new kernel layout: add it to KNOWN_LOGS from its System.map");
+        assert_eq!(kernel.len() % 512, 0);
+        assert!(kernel.len() <= 0x70_0000 && dtb.len() <= 0x6_0000, "the kit's RAM windows");
+        assert_eq!(u32::from_be_bytes([dtb[4], dtb[5], dtb[6], dtb[7]]) as usize, dtb.len());
+    }
+}

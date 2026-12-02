@@ -16,6 +16,9 @@
 // and `--help` attach to the console of the terminal that started them.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod aio;
+mod aio_bundle;
+mod aio_ram;
 mod clock;
 mod engine;
 mod hash;
@@ -24,7 +27,12 @@ mod json;
 mod serial;
 mod gui;
 mod loader;
+mod lz4;
+mod net;
+mod page;
+mod rndis;
 mod shot;
+mod ssh;
 #[cfg(target_os = "windows")]
 mod win;
 
@@ -42,8 +50,10 @@ fn attach_console() {}
 
 fn print_help() {
     println!(
-        "fpvOS Flasher Companion: install fpvOS on a stock unit (SteadyDigital, P1 Air, VR04 goggles, P1 HD VRX)\n\n\
-         Usage: fpvos-flasher-companion [--cli] [--board <board>] [--unit <unit>] [--file <bundle.fwu>]\n\n\
+        "fpvOS Flasher Companion: install fpvOS on a stock unit (SteadyDigital, P1 Air, P1 AIO, VR04 goggles, P1 HD VRX)\n\n\
+         Usage: fpvos-flasher-companion [--cli] [--board <board>] [--unit <unit>] [--file <bundle.fwu>]\n\
+         \x20      fpvos-flasher-companion --aio <check|bank1|select> [--bundle <file>] [--log <file>]\n\
+         \x20      fpvos-flasher-companion --aio-restore\n\n\
          Default opens a window; --cli runs in the terminal. It downloads the newest fpvOS\n\
          for the unit from the fpvOS web flasher ({}), restarts the unit into\n\
          its bootloader, starts fpvOS's installer in its memory and installs fpvOS on the\n\
@@ -58,7 +68,16 @@ fn print_help() {
          --file      install this .fwu instead of downloading one.\n\
          --install-only  only the install, on a unit whose installer already runs.\n\
          --dry-run   check the bootloader and load the installer, but do not start it\n\
-                     or install anything. Power-cycle afterwards.",
+                     or install anything. Power-cycle afterwards.\n\
+         --aio       BETAFPV P1 AIO on stock 2.1.2: a step of its fpvOS install (the newest\n\
+         \x20           release in the flasher's catalog, or --bundle: an AIO .fwu or the\n\
+         \x20           build's install .tar), over the AIO's USB network: check (writes\n\
+         \x20           nothing), bank1 (writes the spare bank; stock still boots), select\n\
+         \x20           (boot fpvOS from then on). Stock's root password: FPVOS_AIO_PASSWORD,\n\
+         \x20           else the release's built-in one, else asked for. Windows: binds WinUSB to stock's USB network the\n\
+         \x20           first time (one prompt); run it as  start /wait fpvos-flasher-companion ...\n\
+         --aio-restore  Windows: give stock's USB network back to Windows' RNDIS driver\n\
+         \x20           (for OpenSSH to stock); removes only the driver --aio installed.",
         engine::FLASHER_URL
     );
 }
@@ -88,7 +107,7 @@ fn install_console(board: engine::Board, unit: Option<&str>, file: Option<&str>)
             return false;
         }
     };
-    let plan = install::Plan { target, unit, file: file.map(Into::into), flasher: engine::FLASHER_URL.to_string() };
+    let plan = install::Plan { target, unit, file: file.map(Into::into), flasher: None };
     let last = std::sync::Mutex::new(String::new());
     let report = |u: install::Update| match u {
         install::Update::Step(s) => println!("== {s:?}"),
@@ -114,9 +133,29 @@ fn install_console(board: engine::Board, unit: Option<&str>, file: Option<&str>)
     }
 }
 
+/// What a panic said, on any thread, for the window's log (gui drains it):
+/// a crash in a worker must not leave a run with no word of why.
+pub static PANICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn main() {
+    let _ = install::USB_REPORT.set(aio::usb_report);
+    // Switching a P1 AIO to fpvOS is offered: the install, the RAM start, the
+    // switch and the start from flash have run on a tester's unit
+    // (2026-12-01). The confirm box says how far that goes.
+    aio::allow_switch();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut p) = PANICS.lock() {
+            p.push(format!(
+                "internal error on thread {:?}: {info}",
+                std::thread::current().name().unwrap_or("unnamed")
+            ));
+        }
+        default_hook(info);
+    }));
+    page::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--cli" || a == "-h" || a == "--help") {
+    if args.iter().any(|a| a == "--cli" || a == "--aio" || a == "--aio-restore" || a == "-h" || a == "--help") {
         attach_console();
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -135,6 +174,9 @@ fn main() {
     let mut unit_id: Option<String> = None;
     let mut file: Option<String> = None;
     let mut screenshot: Option<String> = None;
+    let mut aio_mode: Option<String> = None;
+    let mut bundle: Option<String> = None;
+    let mut log: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -148,6 +190,14 @@ fn main() {
             "--install-only" => install_only = true,
             "--unit" => unit_id = it.next().cloned(),
             "--file" => file = it.next().cloned(),
+            "--aio" => aio_mode = it.next().cloned(),
+            "--aio-restore" => std::process::exit(if aio::restore_console() { 0 } else { 1 }),
+            // Hidden: allow switching a P1 AIO to fpvOS (not proven on a unit yet).
+            "--aio-allow-switch" => aio::allow_switch(),
+            #[cfg(target_os = "windows")]
+            "--aio-restore-elevated" => std::process::exit(aio::restore_elevated()),
+            "--bundle" => bundle = it.next().cloned(),
+            "--log" => log = it.next().cloned(),
             "--worker" => worker = true,
             "--status" => {
                 status = it.next().cloned();
@@ -168,6 +218,15 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    // The P1 AIO install, on stock over its USB network (no bootloader).
+    if let Some(m) = aio_mode {
+        let Some(mode) = aio::Mode::from_arg(&m) else {
+            eprintln!("--aio takes check, bank1 or select");
+            std::process::exit(2);
+        };
+        std::process::exit(if aio::run_console(mode, bundle.as_deref(), log.as_deref()) { 0 } else { 1 });
     }
 
     let board = match &board_id {

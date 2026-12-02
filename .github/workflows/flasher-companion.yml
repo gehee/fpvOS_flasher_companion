@@ -52,6 +52,9 @@ jobs:
           brew list libusb >/dev/null 2>&1 || brew install libusb
       - name: Build
         run: cargo build --release --locked --manifest-path "$APP_DIR/Cargo.toml"
+        env:
+          # BETAFPV's P1 AIO root password, built into the app (src/aio.rs)
+          FPVOS_AIO_STOCK_PASSWORD: ${{ secrets.FPVOS_AIO_STOCK_PASSWORD }}
       - name: Bundle fpvOS Flasher Companion.app (libusb vendored)
         run: |
           set -eux
@@ -187,6 +190,9 @@ jobs:
             /tr http://timestamp.digicert.com /td SHA256 $helper
       - name: "Build (libusb and the helper inside: one self-contained exe)"
         run: cargo build --release --locked --manifest-path "$env:APP_DIR/Cargo.toml"
+        env:
+          # BETAFPV's P1 AIO root password, built into the app (src/aio.rs)
+          FPVOS_AIO_STOCK_PASSWORD: ${{ secrets.FPVOS_AIO_STOCK_PASSWORD }}
       - name: Sign the app
         shell: pwsh
         env:
@@ -233,6 +239,12 @@ jobs:
         run: |
           set -eux
           ls -R dist
+          # The app finds its flasher page at companion/<its tag>.json on the
+          # flasher's site (src/page.rs), by its version: a tag must be it.
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' "$APP_DIR/Cargo.toml" | head -1)
+          if [ "$IS_TAG" = true ] && [ "$TAG" != "flasher-companion-v$VER" ]; then
+            echo "::error::tag $TAG is not this build's version, flasher-companion-v$VER"; exit 1
+          fi
           FLAGS=""
           # a run by hand, or a tag with a suffix (flasher-companion-v0.5.0-alpha1):
           # a prerelease, never releases/latest
