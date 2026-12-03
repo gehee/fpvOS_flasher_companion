@@ -5,11 +5,18 @@
 //! same file the web flasher updates an AIO already on fpvOS with). The stock
 //! side of the install is not firmware and is carried here, as the other
 //! boards' RAM updaters are: `install.sh`, the boot record that selects bank 1
-//! (`gpt-tail.bin`), stock 2.1.2's `/proc/mtd` and the README, from fpvOS's
+//! (`gpt-tail.bin`) and the SHA-256 of the GPT record 0 it was made from
+//! (`gpt0.sha256`), stock 2.1.2's `/proc/mtd` and the README, from fpvOS's
 //! board/p1-aio (assets/p1-aio-installer/README.md has the commit). The images
 //! are padded to whole 4 KiB sectors with 0xff and packed with a SHA256SUMS
 //! into `fpvos-p1-aio-install.tar`, exactly as fpvOS's post-image.sh packs it:
 //! the same bytes, which `install.sh` checks before it writes anything.
+//!
+//! That bundle's boot record is the reference unit's: each unit's GPT carries
+//! its own GUIDs. Before each step, the unit's record 0 is read and the bundle
+//! is made for it (`for_unit`, with aio_gpt): the same images and installer,
+//! that unit's `gpt-tail.bin` and `gpt0.sha256`. `install.sh` refuses a unit
+//! whose record 0 is not the one in `gpt0.sha256`.
 
 use crate::install::{self, Target};
 use std::sync::atomic::AtomicBool;
@@ -31,7 +38,6 @@ pub const TARGET: Target = Target {
 
 const DIR: &str = "fpvos-p1-aio-install";
 const INSTALL_SH: &[u8] = include_bytes!("../assets/p1-aio-installer/install.sh");
-const GPT_TAIL: &[u8] = include_bytes!("../assets/p1-aio-installer/gpt-tail.bin");
 const PROC_MTD: &[u8] = include_bytes!("../assets/p1-aio-installer/proc-mtd.expected");
 const README: &[u8] = include_bytes!("../assets/p1-aio-installer/README.txt");
 
@@ -98,31 +104,79 @@ fn header(name: &str, mode: u32, size: usize, dir: bool) -> [u8; 512] {
     h
 }
 
-/// The install bundle for a checked AIO .fwu.
+/// What a bundle is made of: padded images, the boot record for one unit's
+/// GPT record 0 (`record0`) and the installer's files.
+struct Parts<'a> {
+    kernel: &'a [u8],
+    dtb: &'a [u8],
+    root: &'a [u8],
+    tail: &'a [u8],
+    record0: &'a [u8],
+    install_sh: &'a [u8],
+    readme: &'a [u8],
+    proc_mtd: &'a [u8],
+}
+
+/// The install bundle for a checked AIO .fwu, for the reference unit (the
+/// build's own bundle).
 pub fn tar_from_fwu(fwu: &[u8]) -> Vec<u8> {
     let [kernel, dtb, root] = images(fwu);
     let (kernel, dtb, root) = (pad(kernel), pad(dtb), pad(root));
+    tar_of(&Parts {
+        kernel: &kernel,
+        dtb: &dtb,
+        root: &root,
+        tail: crate::aio_gpt::STOCK_TAIL,
+        record0: crate::aio_gpt::STOCK_RECORD0,
+        install_sh: INSTALL_SH,
+        readme: README,
+        proc_mtd: PROC_MTD,
+    })
+}
+
+/// `bundle` (an install bundle) made for the unit whose GPT record 0 is
+/// `record0`: its images and installer, with that unit's boot record. Err,
+/// with nothing made, unless the record is stock 2.1.2's (aio_gpt).
+pub fn for_unit(bundle: &[u8], record0: &[u8]) -> Result<Vec<u8>, String> {
+    let tail = crate::aio_gpt::tail_for(record0)?;
+    let file = |n: &str| crate::aio_ram::tar_file(bundle, n).ok_or_else(|| format!("the install bundle has no {n}"));
+    Ok(tar_of(&Parts {
+        kernel: file("kernel.img")?,
+        dtb: file("betafpv-p1-aio.dtb")?,
+        root: file("rootfs.squashfs")?,
+        tail: &tail,
+        record0,
+        install_sh: file("install.sh")?,
+        readme: file("README.txt")?,
+        proc_mtd: file("proc-mtd.expected")?,
+    }))
+}
+
+fn tar_of(p: &Parts) -> Vec<u8> {
+    let gpt0 = format!("{}\n", crate::hash::sha256(p.record0));
     let sums: String = [
-        ("kernel.img", &kernel[..]),
-        ("betafpv-p1-aio.dtb", &dtb[..]),
-        ("rootfs.squashfs", &root[..]),
-        ("gpt-tail.bin", GPT_TAIL),
-        ("install.sh", INSTALL_SH),
-        ("proc-mtd.expected", PROC_MTD),
+        ("kernel.img", p.kernel),
+        ("betafpv-p1-aio.dtb", p.dtb),
+        ("rootfs.squashfs", p.root),
+        ("gpt-tail.bin", p.tail),
+        ("gpt0.sha256", gpt0.as_bytes()),
+        ("install.sh", p.install_sh),
+        ("proc-mtd.expected", p.proc_mtd),
     ]
     .iter()
     .map(|(n, b)| format!("{}  {n}\n", crate::hash::sha256(b)))
     .collect();
     // sorted by name, as --sort=name; the modes are the build's files'
-    let files: [(&str, u32, &[u8]); 8] = [
-        ("README.txt", 0o644, README),
+    let files: [(&str, u32, &[u8]); 9] = [
+        ("README.txt", 0o644, p.readme),
         ("SHA256SUMS", 0o644, sums.as_bytes()),
-        ("betafpv-p1-aio.dtb", 0o755, &dtb),
-        ("gpt-tail.bin", 0o644, GPT_TAIL),
-        ("install.sh", 0o755, INSTALL_SH),
-        ("kernel.img", 0o644, &kernel),
-        ("proc-mtd.expected", 0o644, PROC_MTD),
-        ("rootfs.squashfs", 0o644, &root),
+        ("betafpv-p1-aio.dtb", 0o755, p.dtb),
+        ("gpt-tail.bin", 0o644, p.tail),
+        ("gpt0.sha256", 0o644, gpt0.as_bytes()),
+        ("install.sh", 0o755, p.install_sh),
+        ("kernel.img", 0o644, p.kernel),
+        ("proc-mtd.expected", 0o644, p.proc_mtd),
+        ("rootfs.squashfs", 0o644, p.root),
     ];
     let mut tar = Vec::with_capacity(files.iter().map(|f| f.2.len() + 1024).sum::<usize>() + 20 * 512);
     tar.extend(header(&format!("{DIR}/"), 0o755, 0, true));
@@ -224,8 +278,35 @@ pub(crate) mod tests {
         assert_eq!(file("rootfs.squashfs"), &r[..]);
         assert_eq!(file("install.sh"), INSTALL_SH);
         let sums = String::from_utf8(file("SHA256SUMS").to_vec()).unwrap();
-        assert_eq!(sums.lines().count(), 6);
+        assert_eq!(sums.lines().count(), 7);
         assert!(sums.contains(&format!("{}  kernel.img", crate::hash::sha256(file("kernel.img")))));
+        // for the reference unit
+        assert_eq!(file("gpt-tail.bin"), crate::aio_gpt::STOCK_TAIL);
+        assert_eq!(file("gpt0.sha256"), format!("{}\n", crate::hash::sha256(crate::aio_gpt::STOCK_RECORD0)).as_bytes());
+    }
+
+    #[test]
+    fn a_bundle_is_made_for_the_unit_plugged_in() {
+        let made = from_fwu(fwu([&vec![1u8; 5000], &[2u8; 300], &[3u8; 8192]], "2026.12.test")).unwrap();
+        // the reference unit's record: the same bundle
+        assert!(for_unit(&made.tar, crate::aio_gpt::STOCK_RECORD0).unwrap() == made.tar);
+        // another unit's: its boot record and record's SHA-256, all else the same
+        let unit2 = include_bytes!("../assets/p1-aio-installer/tests/stock-2.1.2-gpt-primary-unit2.bin");
+        let tar = for_unit(&made.tar, unit2).unwrap();
+        crate::aio::check_bundle(&tar).unwrap();
+        assert_eq!(tar.len(), made.tar.len());
+        let (file, base) = (|n: &str| crate::aio_ram::tar_file(&tar, n).unwrap(), |n: &str| crate::aio_ram::tar_file(&made.tar, n).unwrap());
+        assert_eq!(file("gpt-tail.bin"), &include_bytes!("../assets/p1-aio-installer/tests/gpt-tail-unit2.bin")[..]);
+        assert_eq!(file("gpt0.sha256"), format!("{}\n", crate::hash::sha256(unit2)).as_bytes());
+        for n in ["kernel.img", "betafpv-p1-aio.dtb", "rootfs.squashfs", "install.sh", "README.txt", "proc-mtd.expected"] {
+            assert_eq!(file(n), base(n), "{n}");
+        }
+        let sums = String::from_utf8(file("SHA256SUMS").to_vec()).unwrap();
+        for n in ["gpt-tail.bin", "gpt0.sha256", "kernel.img"] {
+            assert!(sums.contains(&format!("{}  {n}\n", crate::hash::sha256(file(n)))), "{n}");
+        }
+        // a record that is not stock's: nothing made
+        assert!(for_unit(&made.tar, &[0xff; crate::aio_gpt::RECORD0_SIZE]).is_err());
     }
 
     #[test]

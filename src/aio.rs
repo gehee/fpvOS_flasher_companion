@@ -13,6 +13,11 @@
 //! stock 2.1.2 on bank 0, and `check` writes nothing. Stock in bank 0 is
 //! never written (see the bundle's README).
 //!
+//! Each step first reads the unit's GPT record 0 (a connection of its own,
+//! read only): the boot record that selects bank 1 carries the unit's own
+//! GUIDs, so the bundle sent is made for that record (aio_bundle::for_unit).
+//! A record that is not stock 2.1.2's stops the step there.
+//!
 //! On Windows, libusb needs WinUSB on the gadget's RNDIS function, where
 //! Windows binds its own RNDIS driver. The first run binds WinUSB to it with
 //! the app's libwdi helper (one UAC prompt); it stays bound on that PC, so
@@ -201,23 +206,24 @@ pub fn run_over<L: FrameLink + 'static>(
     mode: Mode,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Output, String> {
-    run_cmd_over(link, cfg, password, bundle, &command(mode), on_event)
+    check_bundle(bundle)?;
+    run_cmd_over(link, cfg, password, Some(bundle), &command(mode), on_event)
 }
 
-/// Run `cmd` on the unit over `link`, with the bundle on its standard input.
+/// Run `cmd` on the unit over `link`, with `input` (the bundle) on its
+/// standard input.
 fn run_cmd_over<L: FrameLink + 'static>(
     link: L,
     cfg: TunnelConfig,
     password: &str,
-    bundle: &[u8],
+    input: Option<&[u8]>,
     cmd: &str,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Output, String> {
-    check_bundle(bundle)?;
     let tunnel = net::open(link, cfg)?;
     let socket = tunnel.stream.try_clone().map_err(|e| format!("local socket: {e}"))?;
-    let mut input: &[u8] = bundle;
-    let result = ssh::run(socket, USER, password, cmd, Some(&mut input), on_event);
+    let mut input = input;
+    let result = ssh::run(socket, USER, password, cmd, input.as_mut().map(|i| i as &mut dyn std::io::Read), on_event);
     // An SSH session that completed is what matters; a late network error
     // after it (the unit tearing the link down) is not a failure. One that
     // failed is told with what the USB network said, which is often the cause.
@@ -242,7 +248,7 @@ fn connect_and_run<L: FrameLink + 'static>(
     open: &mut dyn FnMut() -> Result<(L, String), String>,
     addrs: &[TunnelConfig],
     password: &str,
-    bundle: &[u8],
+    input: Option<&[u8]>,
     cmd: &str,
     on_note: &mut dyn FnMut(Note),
 ) -> Result<Output, String> {
@@ -271,7 +277,7 @@ fn connect_and_run<L: FrameLink + 'static>(
                 on_note(Note::Status(&what));
                 on_note(Note::Status(&format!("running on the unit: {cmd}")));
             }
-            match run_cmd_over(link, cfg, password, bundle, cmd, &mut |e| on_note(Note::Ssh(e))) {
+            match run_cmd_over(link, cfg, password, input, cmd, &mut |e| on_note(Note::Ssh(e))) {
                 Err(e) if not_reached(&e) => {
                     on_note(Note::Status(&format!("{e}; nothing was sent (try {tries} of {})", CONNECT_ROUNDS * addrs.len())));
                     if e.contains("refused") {
@@ -298,6 +304,39 @@ fn connect_and_run<L: FrameLink + 'static>(
     Ok(done.unwrap())
 }
 
+/// Read the unit's GPT record 0 and make `bundle` for it (read only: nothing
+/// is sent but the command). Its od lines go to the log only when the record
+/// is refused, for a bug report.
+fn bundle_for_unit<L: FrameLink + 'static>(
+    open: &mut dyn FnMut() -> Result<(L, String), String>,
+    addrs: &[TunnelConfig],
+    password: &str,
+    bundle: &[u8],
+    on_note: &mut dyn FnMut(Note),
+) -> Result<Vec<u8>, String> {
+    let out = connect_and_run(open, addrs, password, None, crate::aio_gpt::READ_COMMAND, &mut |n| match n {
+        Note::Ssh(Event::Line(_)) => {}
+        n => on_note(n),
+    })?;
+    let refused = |why: String, on_note: &mut dyn FnMut(Note)| {
+        on_note(Note::Status("GPT record 0, as read:"));
+        for l in out.text.lines() {
+            on_note(Note::Status(&format!("gpt0 {l}")));
+        }
+        format!("The AIO's GPT record 0 {why}. Nothing was written. Send the log.")
+    };
+    if out.exit_status != 0 {
+        return Err(refused(format!("could not be read (exit status {})", out.exit_status), on_note));
+    }
+    let record = crate::aio_gpt::from_od(&out.text).map_err(|e| refused(format!("could not be read: {e}"), on_note))?;
+    let made = crate::aio_bundle::for_unit(bundle, &record).map_err(|e| refused(format!("is not stock 2.1.2's: {e}"), on_note))?;
+    on_note(Note::Status(&format!(
+        "GPT record 0: SHA-256 {}, stock 2.1.2's layout; this unit's boot record for bank 1 is made from it",
+        crate::hash::sha256(&record)
+    )));
+    Ok(made)
+}
+
 /// Run one install step on the stock AIO plugged in over USB.
 pub fn run_usb(password: &str, bundle: &[u8], mode: Mode, on_note: &mut dyn FnMut(Note)) -> Result<Output, String> {
     check_bundle(bundle)?;
@@ -311,14 +350,10 @@ pub fn run_usb(password: &str, bundle: &[u8], mode: Mode, on_note: &mut dyn FnMu
     #[cfg(target_os = "windows")]
     prepare_windows(on_note)?;
     on_note(Note::Connecting);
-    let out = connect_and_run(
-        &mut || open_link().map(|l| { let d = l.describe(); (l, d) }),
-        &[TunnelConfig::stock_aio(), TunnelConfig::stock_aio_other()],
-        password,
-        bundle,
-        &command(mode),
-        on_note,
-    )?;
+    let addrs = [TunnelConfig::stock_aio(), TunnelConfig::stock_aio_other()];
+    let mut open = || open_link().map(|l| { let d = l.describe(); (l, d) });
+    let bundle = bundle_for_unit(&mut open, &addrs, password, bundle, on_note)?;
+    let out = connect_and_run(&mut open, &addrs, password, Some(&bundle), &command(mode), on_note)?;
     on_note(Note::Status(&format!("the installer exited with status {}", out.exit_status)));
     Ok(out)
 }
@@ -366,12 +401,15 @@ pub fn enter_loader(password: &str, bundle: &[u8], on_note: &mut dyn FnMut(Note)
     #[cfg(target_os = "windows")]
     prepare_windows(on_note)?;
     on_note(Note::Connecting);
+    let addrs = [TunnelConfig::stock_aio(), TunnelConfig::stock_aio_other()];
+    let mut open = || open_link().map(|l| { let d = l.describe(); (l, d) });
+    let bundle = bundle_for_unit(&mut open, &addrs, password, bundle, on_note)?;
     let mut lines: Vec<String> = Vec::new();
     let result = connect_and_run(
-        &mut || open_link().map(|l| { let d = l.describe(); (l, d) }),
-        &[TunnelConfig::stock_aio(), TunnelConfig::stock_aio_other()],
+        &mut open,
+        &addrs,
         password,
-        bundle,
+        Some(&bundle),
         &loader_command(TO_LOADER),
         &mut |n| {
             if let Note::Ssh(Event::Line(l)) = &n {
@@ -911,14 +949,41 @@ mod tests {
         let (addr, password) = (format!("{}:{}", parts[0], parts[1]), parts[3].to_string());
         let fwu = std::fs::read(std::env::var("FPVOS_AIO_FWU").expect("FPVOS_AIO_FWU")).unwrap();
         let made = crate::aio_bundle::from_fwu(fwu).unwrap();
-        let bundle = &made.tar[..];
+        // The unit's record 0, read as each step reads it, and the bundle
+        // made for it (FPVOS_AIO_SIM_RECORD: the record the unit was given).
+        let mut units = Vec::new();
+        let mut notes = Vec::new();
+        let made_for_unit = bundle_for_unit(
+            &mut || {
+                let (pc, unit) = net::test_cable();
+                units.push(net::test_relay_unit(unit, 22, addr.clone()));
+                Ok((pc, "cable".to_string()))
+            },
+            &[TunnelConfig::stock_aio()],
+            &password,
+            &made.tar,
+            &mut |n| {
+                if let Note::Status(s) = n {
+                    notes.push(s.to_string());
+                }
+            },
+        );
+        for u in units {
+            u.join().unwrap();
+        }
+        let unit_bundle = made_for_unit.unwrap_or_else(|e| panic!("{e}\n{notes:?}"));
+        if let Ok(path) = std::env::var("FPVOS_AIO_SIM_RECORD") {
+            let record = std::fs::read(path).unwrap();
+            assert_eq!(crate::aio_ram::tar_file(&unit_bundle, "gpt-tail.bin").unwrap(), &crate::aio_gpt::tail_for(&record).unwrap()[..]);
+        }
+        let bundle = &unit_bundle[..];
         // The RAM start's command on stock, with a harmless end in place of
         // the restart: (lines, result).
         let before_loader = || {
             let (pc, unit) = net::test_cable();
             let unit_thread = net::test_relay_unit(unit, 22, addr.clone());
             let mut lines = Vec::new();
-            let r = run_cmd_over(pc, TunnelConfig::stock_aio(), &password, bundle, &loader_command("true"), &mut |e| {
+            let r = run_cmd_over(pc, TunnelConfig::stock_aio(), &password, Some(bundle), &loader_command("true"), &mut |e| {
                 if let Event::Line(l) = e {
                     lines.push(l.to_string());
                 }
@@ -978,7 +1043,7 @@ mod tests {
             },
             &[TunnelConfig::stock_aio()],
             "x",
-            &test_bundle(),
+            Some(&test_bundle()),
             &command(Mode::Check),
             &mut |n| {
                 if let Note::Status(s) = n {

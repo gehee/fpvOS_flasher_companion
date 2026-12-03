@@ -18,6 +18,7 @@
 
 mod aio;
 mod aio_bundle;
+mod aio_gpt;
 mod aio_ram;
 mod clock;
 mod engine;
