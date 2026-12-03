@@ -219,15 +219,36 @@ fn tail_state(u: &mut dyn Uboot) -> Result<Tail, String> {
     if rc != 0 {
         return Err(format!("\"sf read\" failed in U-Boot (return code {rc:#x}). Nothing was erased."));
     }
-    let blank = crate::hash::crc32(&vec![0xff; TAIL_LEN]);
-    let lead = crate::hash::crc32(&vec![0xff; RECORD_OFF + 0xe00]);
-    if crc_at(u, "d", TAIL_LEN)? == blank {
+    let ones = |n: usize| crate::hash::crc32(&vec![0xff; n]);
+    if crc_at(u, "d", TAIL_LEN)? == ones(TAIL_LEN) {
         return Ok(Tail::Blank);
     }
-    if crc_at(u, "d", RECORD_OFF + 0xe00)? == lead && u.read(TAIL_RAM + TAIL_LEN as u64 - 0x200, 8)? == b"EFI PART" {
+    // fpvOS's record: nothing before the flash's last 0x5000 bytes; there,
+    // nothing or the stamp fpvOS's updater leaves with an update (STAMP bytes:
+    // what is installed), then nothing up to the record, whose header is in
+    // the last sector.
+    let stamp = u.read(TAIL_RAM + RECORD_OFF as u64, STAMP)?;
+    u.command(&format!("set e {:x}", TAIL_RAM + (RECORD_OFF + STAMP) as u64))?;
+    if crc_at(u, "d", RECORD_OFF)? == ones(RECORD_OFF)
+        && (stamp.iter().all(|&b| b == 0xff) || stamped(&stamp))
+        && crc_at(u, "e", 0xe00 - STAMP)? == ones(0xe00 - STAMP)
+        && u.read(TAIL_RAM + TAIL_LEN as u64 - 0x200, 8)? == b"EFI PART"
+    {
         return Ok(Tail::Record);
     }
     Ok(Tail::Other)
+}
+
+/// The stamp fpvOS's updater (nor.c) writes at the start of the flash's last
+/// 0x5000 bytes with an update: "FPVOSHA1", the installed bundle's SHA-256 in
+/// hex, and a CRC-32 of both.
+const STAMP: usize = 76;
+
+fn stamped(s: &[u8]) -> bool {
+    s.len() == STAMP
+        && s.starts_with(b"FPVOSHA1")
+        && s[8..72].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && s[72..] == crate::hash::crc32(&s[..72]).to_le_bytes()
 }
 
 /// From the loader: erase fpvOS's boot record, so the SPL boots stock's bank.
@@ -797,6 +818,25 @@ mod tests {
         sim.flash_tail = vec![0x11; TAIL_LEN];
         assert!(back_to_stock(&mut sim, false, &quiet).unwrap_err().contains("not erasing"));
         assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")));
+        // the record as fpvOS's updater leaves it, with its stamp: erased too
+        let mut stamp = b"FPVOSHA1".to_vec();
+        stamp.extend(crate::hash::sha256(b"a bundle").as_bytes());
+        let crc = crate::hash::crc32(&stamp);
+        stamp.extend(crc.to_le_bytes());
+        let mut sim = Sim::new();
+        sim.flash_tail = record();
+        sim.flash_tail[RECORD_OFF..RECORD_OFF + STAMP].copy_from_slice(&stamp);
+        assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("erased"));
+        assert!(sim.flash_tail.iter().all(|&b| b == 0xff));
+        // anything else there, or elsewhere before the record: refused
+        for (at, byte) in [(RECORD_OFF + 3, b'x'), (RECORD_OFF + 72, 0), (RECORD_OFF + STAMP, 0), (RECORD_OFF + 0xdff, 0), (RECORD_OFF - 1, 0), (0, 0)] {
+            let mut sim = Sim::new();
+            sim.flash_tail = record();
+            sim.flash_tail[RECORD_OFF..RECORD_OFF + STAMP].copy_from_slice(&stamp);
+            sim.flash_tail[at] = byte;
+            assert!(back_to_stock(&mut sim, false, &quiet).unwrap_err().contains("not erasing"), "{at:#x}");
+            assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")), "{at:#x}");
+        }
         // the erase fails: said so, not reported as done
         let mut sim = Sim::new();
         sim.flash_tail = record();

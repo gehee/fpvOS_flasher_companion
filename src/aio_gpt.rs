@@ -28,6 +28,8 @@ pub const STOCK_TAIL: &[u8] = include_bytes!("../assets/p1-aio-installer/gpt-tai
 
 const ENTRIES: usize = 128;
 const ENTRY: usize = 128;
+/// The entries in use (vendor ... userapp1); the other 115 are all zero.
+const USED: usize = 13;
 /// In record 0: the header (sector 1) and the entries (sectors 2-33).
 const R0_HDR: usize = 512;
 const R0_ENTRIES: usize = 1024;
@@ -42,14 +44,14 @@ pub const READ_COMMAND: &str =
     "PATH=/sbin:/usr/sbin:/bin:/usr/bin; dd if=/dev/mtd4 bs=512 count=34 2>/dev/null | od -A x -t x1";
 
 /// Record 0 with what differs between units zeroed: the header's CRC, disk
-/// GUID and entries' CRC, and each entry's unique GUID (mkgptbank.py's
-/// masked()).
+/// GUID and entries' CRC, and the unique GUID of each entry in use
+/// (mkgptbank.py's masked()).
 fn masked(record: &[u8]) -> Vec<u8> {
     let mut m = record.to_vec();
     for (at, n) in [(R0_HDR + 16, 4), (R0_HDR + 56, 16), (R0_HDR + 88, 4)] {
         m[at..at + n].fill(0);
     }
-    for i in 0..ENTRIES {
+    for i in 0..USED {
         let at = R0_ENTRIES + i * ENTRY + 16;
         m[at..at + 16].fill(0);
     }
@@ -87,7 +89,7 @@ pub fn tail_for(record: &[u8]) -> Result<Vec<u8>, String> {
     let mut tail = STOCK_TAIL.to_vec();
     assert_eq!(tail.len(), TAIL_SIZE);
     tail[TAIL_HDR + 56..TAIL_HDR + 72].copy_from_slice(&record[R0_HDR + 56..R0_HDR + 72]);
-    for i in 0..ENTRIES {
+    for i in 0..USED {
         let (t, r) = (RECORD_AT + i * ENTRY + 16, R0_ENTRIES + i * ENTRY + 16);
         tail[t..t + 16].copy_from_slice(&record[r..r + 16]);
     }
@@ -160,7 +162,7 @@ mod tests {
         assert!(tail == UNIT2_TAIL);
         // only GUIDs and CRCs differ from the reference unit's
         let differ = tail.iter().zip(STOCK_TAIL).filter(|(a, b)| a != b).count();
-        assert!(differ > 0 && differ <= 14 * 16 + 8, "{differ}");
+        assert!(differ > 0 && differ <= (USED + 1) * 16 + 8, "{differ}");
     }
 
     #[test]
@@ -176,6 +178,14 @@ mod tests {
         // the layout changed (kernel1 one sector longer), its CRCs made to hold
         let mut r = STOCK_RECORD0.to_vec();
         r[R0_ENTRIES + 8 * ENTRY + 40] ^= 1;
+        let entries = crc32(&r[R0_ENTRIES..R0_ENTRIES + ENTRIES * ENTRY]);
+        r[R0_HDR + 88..R0_HDR + 92].copy_from_slice(&entries.to_le_bytes());
+        let header = header_crc(&r[R0_HDR..]);
+        r[R0_HDR + 16..R0_HDR + 20].copy_from_slice(&header.to_le_bytes());
+        assert!(tail_for(&r).unwrap_err().contains("layout"));
+        // a GUID in an unused entry, its CRCs made to hold
+        let mut r = STOCK_RECORD0.to_vec();
+        r[R0_ENTRIES + 100 * ENTRY + 16] = 0x55;
         let entries = crc32(&r[R0_ENTRIES..R0_ENTRIES + ENTRIES * ENTRY]);
         r[R0_HDR + 88..R0_HDR + 92].copy_from_slice(&entries.to_le_bytes());
         let header = header_crc(&r[R0_HDR..]);

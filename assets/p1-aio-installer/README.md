@@ -17,7 +17,7 @@ firmware:
 - `proc-mtd.expected`: stock 2.1.2's `/proc/mtd`, which the installer checks.
 - `README.txt`: the bundle's README, for whoever unpacks it by hand.
 
-From fpvOS `br-external/board/p1-aio/` (branch `next`, 2165c9b), as its
+From fpvOS `br-external/board/p1-aio/` (branch `next`, 9896b5a), as its
 build packs them (`output/p1-aio/images/fpvos-p1-aio-install/`). A bundle this
 app makes from that build's `.fwu` is byte for byte the build's own
 (`aio_bundle::tests::the_bundle_is_the_builds_own`). Take them from a new
