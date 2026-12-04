@@ -43,6 +43,21 @@ const TAIL_SIZE: usize = 0x5000;
 pub const READ_COMMAND: &str =
     "PATH=/sbin:/usr/sbin:/bin:/usr/bin; dd if=/dev/mtd4 bs=512 count=34 2>/dev/null | od -A x -t x1";
 
+/// What a refused unit is, for a bug report (read only): stock's version, the
+/// kernel's command line and partition table, where in each partition a GPT
+/// header is and how it starts, the whole gpt partition and the flash's last
+/// 0x5000 bytes (where record 1 goes) in od's hex. One line, for stock's shell.
+pub const DIAG_COMMAND: &str = "PATH=/sbin:/usr/sbin:/bin:/usr/bin; \
+    echo '== version'; cat /usr/usrdata/sdk_version.json 2>&1; uname -a; \
+    echo '== cmdline'; cat /proc/cmdline; \
+    echo '== mtd'; cat /proc/mtd; \
+    echo '== partitions: name, first 16 bytes, lines holding a GPT header'; \
+    for d in /sys/class/mtd/mtd*[0-9]; do n=${d##*mtd}; [ $n != 0 ] || continue; \
+    echo \"mtd$n $(cat $d/name) $(cat $d/offset 2>/dev/null) $(dd if=/dev/mtd$n bs=16 count=1 2>/dev/null | od -A n -t x1) efi=$(grep -c 'EFI PART' /dev/mtd$n 2>/dev/null)\"; done; \
+    echo '== gpt partition (mtd4)'; dd if=/dev/mtd4 2>/dev/null | od -A x -t x1; \
+    echo '== flash end (mtd0, last 0x5000 bytes)'; dd if=/dev/mtd0 bs=4096 skip=8187 count=5 2>/dev/null | od -A x -t x1; \
+    echo '== end'";
+
 /// Record 0 with what differs between units zeroed: the header's CRC, disk
 /// GUID and entries' CRC, and the unique GUID of each entry in use
 /// (mkgptbank.py's masked()).

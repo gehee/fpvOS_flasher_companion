@@ -786,6 +786,7 @@ impl FlasherCompanionApp {
             utc_now(),
         ));
         self.notice = None;
+        self.confirm_switch = false;
         self.phase = Phase::Running;
         self.run_board = Some(Board::P1Aio);
         self.board_pick = Some(Board::P1Aio);
@@ -794,6 +795,7 @@ impl FlasherCompanionApp {
             Mode::Check => &[Step::Connect, Step::Send, Step::Check],
             Mode::Bank1 => &[Step::Connect, Step::Send, Step::Check, Step::Write],
             Mode::Select => &[Step::Connect, Step::Send, Step::Check, Step::Switch],
+            Mode::Install => &[Step::Connect, Step::Send, Step::Check, Step::Write, Step::Switch],
             Mode::RamBoot => &[Step::Connect, Step::Send, Step::Check, Step::Reboot, Step::Verify, Step::Load, Step::Boot],
             Mode::LoaderStock => &[Step::Verify, Step::Switch],
             Mode::LoaderLog => &[Step::Verify, Step::Load],
@@ -1057,7 +1059,7 @@ impl FlasherCompanionApp {
                 self.phase = Phase::Installed(mode);
                 self.progress = None;
                 self.detail.clear();
-                if mode == Mode::Select {
+                if mode.switches() {
                     self.aio_password.clear();
                 }
                 self.note("Finished.".into());
@@ -1437,6 +1439,10 @@ impl FlasherCompanionApp {
         match (&self.phase, self.aio_mode) {
             (Phase::Running, Some(Mode::Check)) => ("Checking your P1 AIO", "Nothing is written. Keep the AIO plugged in."),
             (Phase::Running, Some(Mode::Select)) => ("Switching the AIO to fpvOS", "Keep the AIO plugged in until this finishes."),
+            (Phase::Running, Some(Mode::Install)) => (
+                "Installing fpvOS",
+                "It is written to the spare bank and read back, then the AIO is switched to it and restarted. Keep the AIO plugged in until this finishes.",
+            ),
             (Phase::Running, Some(Mode::RamBoot)) => (
                 "Starting fpvOS from RAM",
                 "A test start: nothing is written to the AIO's flash, and stock stays selected. Keep the AIO plugged in.",
@@ -1473,11 +1479,16 @@ impl FlasherCompanionApp {
                 "Written and read back. Stock still boots. Switch the AIO to fpvOS when you're ready.",
             ),
             (Phase::Installed(Mode::Bank1), _) => ("fpvOS is on the spare bank", "Written and read back. Stock still boots as before."),
+            (Phase::Installed(Mode::Install), _) => (
+                "Your P1 AIO runs fpvOS",
+                "It is restarting into fpvOS now: give it a minute. If it does not come back on USB, unplug the AIO and its power for five seconds. Stock stays on its other bank. To go back, open this app with the AIO on fpvOS: it offers Return to stock.",
+            ),
             (Phase::Installed(Mode::Select), _) => (
                 "Your P1 AIO runs fpvOS",
                 "Unplug the AIO and its power, then plug it back in: it starts fpvOS. Stock stays on its other bank. To go back, open this app with the AIO on fpvOS: it offers Return to stock.",
             ),
             (Phase::Failed(_), Some(Mode::Select)) => ("The switch stopped", "Read the message below before you unplug the AIO."),
+            (Phase::Failed(_), Some(Mode::Install)) => ("The install stopped", "Read the message below before you unplug the AIO: it says what was written."),
             (Phase::Failed(_), _) => (
                 "The install stopped",
                 "Stock still boots: its own bank was not touched. Unplug the AIO, plug it back in, and try again.",
@@ -1488,7 +1499,7 @@ impl FlasherCompanionApp {
             ),
             (Phase::Idle | Phase::Done { .. } | Phase::Returned(_), _) => (
                 "Install fpvOS on your P1 AIO",
-                "fpvOS goes onto the AIO's spare flash bank, over its USB cable. Stock stays on its own bank and keeps booting.",
+                "fpvOS goes onto the AIO's spare flash bank, over its USB cable, and the AIO is then switched to it. Stock stays on its own bank.",
             ),
         }
     }
@@ -1535,7 +1546,7 @@ impl FlasherCompanionApp {
             (Phase::Done { dry_run: true }, _) => state_word(ui, "Dry run done", ACCENT, false),
             (Phase::Installed(Mode::Check), _) => state_word(ui, "Checks passed", ACCENT, false),
             (Phase::Installed(Mode::Bank1), _) => state_word(ui, "fpvOS on spare bank", ACCENT, false),
-            (Phase::Installed(Mode::Select), _) => state_word(ui, "fpvOS installed", ACCENT, false),
+            (Phase::Installed(Mode::Select | Mode::Install), _) => state_word(ui, "fpvOS installed", ACCENT, false),
             (Phase::Installed(Mode::RamBoot), _) => state_word(ui, "fpvOS running from RAM", ACCENT, false),
             (Phase::Installed(Mode::LoaderStock), _) => state_word(ui, "Stock selected", ACCENT, false),
             (Phase::Installed(Mode::LoaderLog), _) => state_word(ui, "Log read", ACCENT, false),
@@ -1830,7 +1841,7 @@ impl FlasherCompanionApp {
             _ if self.stock_return || matches!(self.phase, Phase::Returned(_)) => {
                 Some("Only which bank starts changes: stock's bank and fpvOS's are left as they are.")
             }
-            _ if self.is_aio() => Some("Stock stays on its own flash bank and keeps booting until you switch."),
+            _ if self.is_aio() => Some("Stock stays on its own flash bank; this app can bring it back."),
             Phase::Idle if self.detected == Detected::Fpvos => None,
             Phase::Running if self.wrote => {
                 Some("Keep the unit plugged in and powered: fpvOS goes on the bank stock is not on, so stock stays on the other one.")
@@ -1934,31 +1945,44 @@ impl FlasherCompanionApp {
             ui.add_space(14.0);
         }
         let ready = self.aio_ready();
+        if self.confirm_switch {
+            self.aio_install_confirm(ui, ctx);
+            return;
+        }
         if button(ui, "Install fpvOS", Look::Solid, ready, full) || (enter && ready) {
-            self.start_aio(ctx, Mode::Bank1);
+            self.confirm_switch = true;
             return;
-        }
-        ui.add_space(8.0);
-        if link(ui, "Check only  (writes nothing)", if ready { DATA } else { FAINT }) && ready {
-            self.start_aio(ctx, Mode::Check);
-            return;
-        }
-        ui.add_space(6.0);
-        if link(ui, "Test start from RAM  (after an install; writes nothing)", if ready { DATA } else { FAINT }) && ready {
-            self.start_aio(ctx, Mode::RamBoot);
-            return;
-        }
-        if built_in && !self.aio_other_password {
-            ui.add_space(6.0);
-            if link(ui, "Use another password for stock", DATA) {
-                self.aio_other_password = true;
-            }
         }
         if cfg!(target_os = "windows") {
             ui.add_space(4.0);
             ui.label(body("The first time, Windows asks to install a USB driver for the AIO's network.", 13.5, QUIET));
         }
         self.aio_restore_row(ui, ctx);
+    }
+
+    /// The whole install is about to start: it ends with the AIO switched to
+    /// fpvOS, so it is asked for once.
+    fn aio_install_confirm(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        note_box(ui, WARN, |ui| {
+            ui.label(caps("Install fpvOS and switch the AIO to it?", 12.0, WARN));
+            ui.label(body(
+                "fpvOS is written to the spare bank and read back; then the AIO is switched to it and restarted: it starts fpvOS instead of stock. Stock stays on its own bank. If fpvOS does not come up on USB, the way back may need the serial console.",
+                13.5,
+                TEXT,
+            ));
+        });
+        ui.add_space(10.0);
+        let half = Some((ui.available_width() - 10.0) / 2.0);
+        let mut go = false;
+        ui.horizontal(|ui| {
+            if button(ui, "Cancel", Look::Outline, true, half) {
+                self.confirm_switch = false;
+            }
+            go = button(ui, "Yes, install", Look::Solid, self.aio_ready(), half);
+        });
+        if go {
+            self.start_aio(ctx, Mode::Install);
+        }
     }
 
     /// The AIO is in its USB loader (after a failed start, or put there): what
@@ -2011,9 +2035,13 @@ impl FlasherCompanionApp {
         let full = Some(ui.available_width());
         match mode {
             Mode::Check => {
+                if self.confirm_switch {
+                    self.aio_install_confirm(ui, ctx);
+                    return;
+                }
                 let ready = self.aio_ready();
                 if button(ui, "Install fpvOS", Look::Solid, ready, full) {
-                    self.start_aio(ctx, Mode::Bank1);
+                    self.confirm_switch = true;
                     return;
                 }
             }
@@ -2071,7 +2099,7 @@ impl FlasherCompanionApp {
                 }
                 return;
             }
-            Mode::Select => {
+            Mode::Select | Mode::Install => {
                 if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
                     engine::open_url(&crate::page::flasher_url());
                 }

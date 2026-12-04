@@ -999,7 +999,7 @@ mod tests {
         for m in [crate::aio::Mode::Check, crate::aio::Mode::Bank1, crate::aio::Mode::Select] {
             assert!(matches!(parse_line(&format!("I\t{}", m.arg())), Some(Update::Installed(x)) if x == m));
         }
-        assert!(parse_line("I\tinstall").is_none());
+        assert!(parse_line("I\tinstalled").is_none());
     }
 
     #[test]

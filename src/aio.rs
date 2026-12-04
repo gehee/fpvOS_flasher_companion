@@ -118,6 +118,8 @@ pub enum Mode {
     Bank1,
     /// Select bank 1: the unit boots fpvOS from then on.
     Select,
+    /// The whole install in one connection: `bank1`, then `select`.
+    Install,
     /// Start the fpvOS on bank 1 from RAM, through stock's USB loader: stock
     /// stays selected (aio_ram).
     RamBoot,
@@ -133,6 +135,7 @@ impl Mode {
             Mode::Check => "check",
             Mode::Bank1 => "bank1",
             Mode::Select => "select",
+            Mode::Install => "install",
             Mode::RamBoot => "ram-boot",
             Mode::LoaderStock => "loader-stock",
             Mode::LoaderLog => "loader-log",
@@ -140,20 +143,33 @@ impl Mode {
     }
     /// The installer's own steps (`install.sh <arg>` on stock, over SSH).
     pub fn from_arg(s: &str) -> Option<Mode> {
-        [Mode::Check, Mode::Bank1, Mode::Select].into_iter().find(|m| m.arg() == s)
+        [Mode::Check, Mode::Bank1, Mode::Select, Mode::Install].into_iter().find(|m| m.arg() == s)
+    }
+    /// Whether the step ends with the unit switched to fpvOS.
+    pub fn switches(self) -> bool {
+        matches!(self, Mode::Select | Mode::Install)
     }
     /// Every step, for the worker line that carries one.
     pub fn from_any(s: &str) -> Option<Mode> {
-        [Mode::Check, Mode::Bank1, Mode::Select, Mode::RamBoot, Mode::LoaderStock, Mode::LoaderLog].into_iter().find(|m| m.arg() == s)
+        [Mode::Check, Mode::Bank1, Mode::Select, Mode::Install, Mode::RamBoot, Mode::LoaderStock, Mode::LoaderLog].into_iter().find(|m| m.arg() == s)
     }
 }
 
 /// The command run on the unit, with the bundle on its standard input.
+/// `Install` is the installer's `bank1` then, only if that ended well, its
+/// `select` (which checks the unit again and compares bank 1 with the bundle
+/// before it selects it): the same two runs, without a second connection.
+/// Then, only if that ended well too, stock restarts itself (as its own
+/// `fb_reboot` ends: `sync`, `reboot`), and the unit comes back on fpvOS.
+/// The restart waits three seconds, detached, so that the session ends first
+/// with every line delivered: a restart at once can take the last ones.
 pub fn command(mode: Mode) -> String {
-    format!(
-        "cd /tmp && rm -rf {BUNDLE_DIR} && tar -xf - && sh {BUNDLE_DIR}/install.sh {}",
-        mode.arg()
-    )
+    let run = |arg: &str| format!("sh {BUNDLE_DIR}/install.sh {arg}");
+    let steps = match mode {
+        Mode::Install => format!("{} && {} && echo '{SAYS_REBOOT}' && sync && {{ (sleep 3; PATH=/sbin:/usr/sbin:/bin:/usr/bin reboot) </dev/null >/dev/null 2>&1 & }}", run("bank1"), run("select")),
+        m => run(m.arg()),
+    };
+    format!("cd /tmp && rm -rf {BUNDLE_DIR} && tar -xf - && {steps}")
 }
 
 /// Refuse anything that is not an install bundle: a ustar archive whose first
@@ -325,11 +341,35 @@ fn bundle_for_unit<L: FrameLink + 'static>(
         }
         format!("The AIO's GPT record 0 {why}. Nothing was written. Send the log.")
     };
-    if out.exit_status != 0 {
-        return Err(refused(format!("could not be read (exit status {})", out.exit_status), on_note));
-    }
-    let record = crate::aio_gpt::from_od(&out.text).map_err(|e| refused(format!("could not be read: {e}"), on_note))?;
-    let made = crate::aio_bundle::for_unit(bundle, &record).map_err(|e| refused(format!("is not stock 2.1.2's: {e}"), on_note))?;
+    let made = if out.exit_status != 0 {
+        Err(format!("could not be read (exit status {})", out.exit_status))
+    } else {
+        crate::aio_gpt::from_od(&out.text)
+            .map_err(|e| format!("could not be read: {e}"))
+            .and_then(|record| crate::aio_bundle::for_unit(bundle, &record).map(|made| (made, record)).map_err(|e| format!("is not stock 2.1.2's: {e}")))
+    };
+    let (made, record) = match made {
+        Ok(m) => m,
+        Err(why) => {
+            let e = refused(why, on_note);
+            // What this unit is instead, for the log (read only). Its failure
+            // changes nothing: the step has stopped.
+            on_note(Note::Status("Reading what this unit is, for the log (read only):"));
+            let mut lines = Vec::new();
+            let diag = connect_and_run(open, addrs, password, None, crate::aio_gpt::DIAG_COMMAND, &mut |n| {
+                if let Note::Ssh(Event::Line(l)) = n {
+                    lines.push(format!("diag {l}"));
+                }
+            });
+            for l in &lines {
+                on_note(Note::Status(l));
+            }
+            if let Err(d) = diag {
+                on_note(Note::Status(&format!("the unit's state could not be read: {d}")));
+            }
+            return Err(e);
+        }
+    };
     on_note(Note::Status(&format!(
         "GPT record 0: SHA-256 {}, stock 2.1.2's layout; this unit's boot record for bank 1 is made from it",
         crate::hash::sha256(&record)
@@ -340,7 +380,7 @@ fn bundle_for_unit<L: FrameLink + 'static>(
 /// Run one install step on the stock AIO plugged in over USB.
 pub fn run_usb(password: &str, bundle: &[u8], mode: Mode, on_note: &mut dyn FnMut(Note)) -> Result<Output, String> {
     check_bundle(bundle)?;
-    if mode == Mode::Select && !switch_allowed() {
+    if mode.switches() && !switch_allowed() {
         return Err(SWITCH_OFF.into());
     }
     // What USB shows, into the log before anything is tried.
@@ -353,14 +393,33 @@ pub fn run_usb(password: &str, bundle: &[u8], mode: Mode, on_note: &mut dyn FnMu
     let addrs = [TunnelConfig::stock_aio(), TunnelConfig::stock_aio_other()];
     let mut open = || open_link().map(|l| { let d = l.describe(); (l, d) });
     let bundle = bundle_for_unit(&mut open, &addrs, password, bundle, on_note)?;
-    let out = connect_and_run(&mut open, &addrs, password, Some(&bundle), &command(mode), on_note)?;
+    let mut lines: Vec<String> = Vec::new();
+    let result = connect_and_run(&mut open, &addrs, password, Some(&bundle), &command(mode), &mut |n| {
+        if let Note::Ssh(Event::Line(l)) = &n {
+            lines.push(l.to_string());
+        }
+        on_note(n)
+    });
+    let out = through_restart(mode, result, &lines)?;
     on_note(Note::Status(&format!("the installer exited with status {}", out.exit_status)));
     Ok(out)
+}
+
+/// The whole install ends with the unit restarting, which usually takes the
+/// session with it: once everything was said, down to the restart, a lost
+/// session (or whatever status the dying shell left) is the install done.
+fn through_restart(mode: Mode, result: Result<Output, String>, lines: &[String]) -> Result<Output, String> {
+    let said_all = mode == Mode::Install && done_lines(mode).iter().all(|d| lines.iter().any(|l| l.trim_start().starts_with(d)));
+    match result {
+        _ if said_all => Ok(Output { exit_status: 0, text: lines.join("\n") }),
+        other => other,
+    }
 }
 
 /// What stock runs to go to its USB loader: its own `fb_reboot` (stock has no
 /// other way in), with the PATH dropbear's shell lacks.
 const TO_LOADER: &str = "sync && PATH=/sbin:/usr/sbin:/bin:/usr/bin /etc/fb_reboot 9311";
+const SAYS_REBOOT: &str = "fpvOS: restarting the AIO";
 const SAYS_HELD: &str = "fpvOS: the spare bank holds this image";
 const SAYS_RESTART: &str = "fpvOS: restarting into the USB loader";
 
@@ -459,13 +518,20 @@ pub fn usb_report() -> Vec<String> {
 
 /// The line the installer ends each step with when it did it. An exit status
 /// of 0 without it is no success: a shell killed on the unit leaves none.
-fn done_line(mode: Mode) -> &'static str {
+const SELECTED: &str = "fpvOS: selected.";
+/// The installer's "selected" line asks for a power cycle; the whole install
+/// restarts the unit itself, so its log says that instead.
+const SELECTED_THEN_RESTART: &str = "fpvOS: selected. The AIO restarts by itself and boots fpvOS (USB Ethernet 192.168.2.1, root/root).";
+
+fn done_lines(mode: Mode) -> &'static [&'static str] {
+    const WRITTEN: &str = "fpvOS: bank 1 written and verified.";
     match mode {
-        Mode::Check => "fpvOS: all checks pass; nothing written.",
-        Mode::Bank1 => "fpvOS: bank 1 written and verified.",
-        Mode::Select => "fpvOS: selected.",
+        Mode::Check => &["fpvOS: all checks pass; nothing written."],
+        Mode::Bank1 => &[WRITTEN],
+        Mode::Select => &[SELECTED],
+        Mode::Install => &[WRITTEN, SELECTED, SAYS_REBOOT],
         // not installer steps: these never reach here (aio_ram)
-        Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => "",
+        Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => &[],
     }
 }
 
@@ -474,9 +540,10 @@ fn outcome(mode: Mode, out: &Output) -> Result<(), String> {
     if out.exit_status != 0 {
         return Err(stop_reason(&out.text));
     }
-    if !out.text.lines().any(|l| l.trim_start().starts_with(done_line(mode))) {
+    let said = |done: &str| out.text.lines().any(|l| l.trim_start().starts_with(done));
+    if !done_lines(mode).iter().all(|d| said(d)) {
         return Err(format!(
-            "The installer ended without saying it was done (exit status 0, last line: \"{}\"). Treat the step as not done: stock still boots. Send the log.",
+            "The installer ended without saying it was done (exit status 0, last line: \"{}\"). Treat the step as not done. Send the log.",
             out.text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("none")
         ));
     }
@@ -538,7 +605,19 @@ pub fn run_gui(password: &str, mode: Mode, report: &crate::engine::Report) -> bo
     let run = || -> Result<Output, String> {
         let made = session_bundle(report)?;
         let total = made.tar.len();
-        run_usb(password, &made.tar, mode, &mut |n| report_note(n, total, report))
+        // `Install` checks the unit a second time, before it selects bank 1:
+        // the step list stays on its way forward.
+        let mut written = false;
+        run_usb(password, &made.tar, mode, &mut |n| match n {
+            Note::Ssh(Event::Line(l)) if written && l.starts_with("fpvOS: checking") => report(Update::Status(l.into())),
+            Note::Ssh(Event::Line(l)) if mode == Mode::Install && l.starts_with(SELECTED) => report(Update::Status(SELECTED_THEN_RESTART.into())),
+            n => {
+                if let Note::Ssh(Event::Line(l)) = &n {
+                    written |= l.starts_with("fpvOS: bank 1 written");
+                }
+                report_note(n, total, report)
+            }
+        })
     };
     match run().and_then(|out| outcome(mode, &out)) {
         Ok(()) => {
@@ -692,9 +771,10 @@ pub fn run_console(mode: Mode, bundle_path: Option<&str>, log_path: Option<&str>
         Mode::Check => say("  Checks only: nothing is written."),
         Mode::Bank1 => say("  Writes fpvOS to the unused bank 1. Stock stays on bank 0 and still boots."),
         Mode::Select => say("  Selects bank 1: from the next power cycle the AIO boots fpvOS."),
+        Mode::Install => say("  Writes fpvOS to the unused bank 1, selects it, and restarts the AIO: it boots fpvOS. Stock stays on bank 0."),
         Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => {}
     }
-    if mode == Mode::Select && !switch_allowed() {
+    if mode.switches() && !switch_allowed() {
         return fail(format!("{SWITCH_OFF} (--aio-allow-switch turns it on, for testing.)"));
     }
     // the firmware: the file given (an AIO .fwu, or the build's install
@@ -746,6 +826,7 @@ pub fn run_console(mode: Mode, bundle_path: Option<&str>, log_path: Option<&str>
                 }
             }
         }
+        Note::Ssh(Event::Line(l)) if mode == Mode::Install && l.starts_with(SELECTED) => say(&format!("  {SELECTED_THEN_RESTART}")),
         Note::Ssh(Event::Line(l)) => say(&format!("  {l}")),
         Note::Ssh(Event::Quiet(s)) => say(&format!("  (no output for {s} s: the unit is still working)")),
     });
@@ -817,10 +898,16 @@ mod tests {
 
     #[test]
     fn modes_round_trip_and_command_is_the_readme_one() {
-        for m in [Mode::Check, Mode::Bank1, Mode::Select] {
+        for m in [Mode::Check, Mode::Bank1, Mode::Select, Mode::Install] {
             assert_eq!(Mode::from_arg(m.arg()), Some(m));
         }
-        assert_eq!(Mode::from_arg("install"), None);
+        assert_eq!(Mode::from_arg("ram-boot"), None);
+        // the whole install: select runs only if bank1 ended well
+        assert_eq!(
+            command(Mode::Install),
+            "cd /tmp && rm -rf fpvos-p1-aio-install && tar -xf - && sh fpvos-p1-aio-install/install.sh bank1 && sh fpvos-p1-aio-install/install.sh select \
+             && echo 'fpvOS: restarting the AIO' && sync && { (sleep 3; PATH=/sbin:/usr/sbin:/bin:/usr/bin reboot) </dev/null >/dev/null 2>&1 & }"
+        );
         assert_eq!(
             command(Mode::Bank1),
             "cd /tmp && rm -rf fpvos-p1-aio-install && tar -xf - && sh fpvos-p1-aio-install/install.sh bank1"
@@ -996,7 +1083,10 @@ mod tests {
         let err = r.unwrap_err();
         assert!(err.contains("does not hold this app's kernel.img"), "{err}\n{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("restarting")), "{lines:?}");
-        for mode in [Mode::Check, Mode::Bank1, Mode::Select] {
+        // FPVOS_AIO_SIM_INSTALL: the whole install in one connection, on a
+        // unit nothing was written to (the steps one by one, without it).
+        let modes: &[Mode] = if std::env::var("FPVOS_AIO_SIM_INSTALL").is_ok() { &[Mode::Install] } else { &[Mode::Check, Mode::Bank1, Mode::Select] };
+        for mode in modes.iter().copied() {
             if mode == Mode::Select {
                 // installed, not selected: the bank is compared and the restart follows
                 let (r, lines) = before_loader();
@@ -1006,14 +1096,14 @@ mod tests {
             let (pc, unit) = net::test_cable();
             let unit_thread = net::test_relay_unit(unit, 22, addr.clone());
             let mut lines = Vec::new();
-            let out = run_over(pc, TunnelConfig::stock_aio(), &password, bundle, mode, &mut |e| {
+            let result = run_over(pc, TunnelConfig::stock_aio(), &password, bundle, mode, &mut |e| {
                 if let Event::Line(l) = e {
                     lines.push(l.to_string());
                 }
-            })
-            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            });
+            let out = through_restart(mode, result, &lines).unwrap_or_else(|e| panic!("{mode:?}: {e}\n{lines:?}"));
             outcome(mode, &out).unwrap_or_else(|e| panic!("{mode:?}: {e}\n{}", out.text));
-            assert!(lines.iter().any(|l| l.starts_with(done_line(mode))), "{mode:?}: {lines:?}");
+            assert!(done_lines(mode).iter().all(|d| lines.iter().any(|l| l.starts_with(d))), "{mode:?}: {lines:?}");
             unit_thread.join().unwrap();
         }
     }
@@ -1084,6 +1174,20 @@ mod tests {
         assert!(outcome(Mode::Bank1, &out(0, bank1)).is_ok());
         assert!(outcome(Mode::Select, &out(0, "fpvOS: selected. Power-cycle the AIO\n")).is_ok());
         // Exit status 0 with no word of the end (the shell was killed): not done.
+        // the whole install is done only when both were said
+        let selected = "fpvOS: bank 1 holds this bundle; selecting it (GPT backup record, generation 2)\nfpvOS: selected. Power-cycle the AIO\n";
+        let all = format!("{bank1}{selected}{SAYS_REBOOT}\n");
+        assert!(outcome(Mode::Install, &out(0, &all)).is_ok());
+        assert!(outcome(Mode::Install, &out(0, bank1)).is_err());
+        assert!(outcome(Mode::Install, &out(0, &format!("{bank1}{selected}"))).is_err());
+        // the restart usually takes the session: no failure once all was said
+        let l = |t: &str| t.lines().map(str::to_string).collect::<Vec<_>>();
+        let lost = || Err::<Output, String>("ssh: connection lost".into());
+        assert!(through_restart(Mode::Install, lost(), &l(&all)).and_then(|o| outcome(Mode::Install, &o)).is_ok());
+        assert!(through_restart(Mode::Install, Ok(out(137, &all)), &l(&all)).and_then(|o| outcome(Mode::Install, &o)).is_ok());
+        // lost before the restart was announced, or in another step: the error stands
+        assert!(through_restart(Mode::Install, lost(), &l(&format!("{bank1}{selected}"))).is_err());
+        assert!(through_restart(Mode::Select, lost(), &l(selected)).is_err());
         let cut = outcome(Mode::Bank1, &out(0, "fpvOS: writing rootfs.squashfs to userapp1\n")).unwrap_err();
         assert!(cut.contains("without saying it was done") && cut.contains("writing rootfs.squashfs"), "{cut}");
         // Another step's last line is not this one's.

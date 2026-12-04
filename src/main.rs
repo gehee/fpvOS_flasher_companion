@@ -53,7 +53,7 @@ fn print_help() {
     println!(
         "fpvOS Flasher Companion: install fpvOS on a stock unit (SteadyDigital, P1 Air, P1 AIO, VR04 goggles, P1 HD VRX)\n\n\
          Usage: fpvos-flasher-companion [--cli] [--board <board>] [--unit <unit>] [--file <bundle.fwu>]\n\
-         \x20      fpvos-flasher-companion --aio <check|bank1|select> [--bundle <file>] [--log <file>]\n\
+         \x20      fpvos-flasher-companion --aio <check|bank1|select|install> [--bundle <file>] [--log <file>]\n\
          \x20      fpvos-flasher-companion --aio-restore\n\n\
          Default opens a window; --cli runs in the terminal. It downloads the newest fpvOS\n\
          for the unit from the fpvOS web flasher ({}), restarts the unit into\n\
@@ -74,7 +74,8 @@ fn print_help() {
          \x20           release in the flasher's catalog, or --bundle: an AIO .fwu or the\n\
          \x20           build's install .tar), over the AIO's USB network: check (writes\n\
          \x20           nothing), bank1 (writes the spare bank; stock still boots), select\n\
-         \x20           (boot fpvOS from then on). Stock's root password: FPVOS_AIO_PASSWORD,\n\
+         \x20           (boot fpvOS from then on), install (bank1, select, then a restart\n\
+         \x20           into fpvOS, in one run). Stock's root password: FPVOS_AIO_PASSWORD,\n\
          \x20           else the release's built-in one, else asked for. Windows: binds WinUSB to stock's USB network the\n\
          \x20           first time (one prompt); run it as  start /wait fpvos-flasher-companion ...\n\
          --aio-restore  Windows: give stock's USB network back to Windows' RNDIS driver\n\
@@ -224,7 +225,7 @@ fn main() {
     // The P1 AIO install, on stock over its USB network (no bootloader).
     if let Some(m) = aio_mode {
         let Some(mode) = aio::Mode::from_arg(&m) else {
-            eprintln!("--aio takes check, bank1 or select");
+            eprintln!("--aio takes check, bank1, select or install");
             std::process::exit(2);
         };
         std::process::exit(if aio::run_console(mode, bundle.as_deref(), log.as_deref()) { 0 } else { 1 });
