@@ -1053,6 +1053,12 @@ impl FlasherCompanionApp {
                 }
             }
             Update::Installed(mode) => {
+                // The whole install ends before the switch on a unit whose
+                // stock runs from bank 1 (aio::run_usb): no switch was made.
+                if mode == Mode::Bank1 && self.aio_mode == Some(Mode::Install) {
+                    self.steps.retain(|(stage, _)| *stage != Stage::Run(Step::Switch));
+                    self.aio_mode = Some(Mode::Bank1);
+                }
                 for (_, mark) in self.steps.iter_mut() {
                     *mark = Mark::Done;
                 }
@@ -1476,7 +1482,7 @@ impl FlasherCompanionApp {
             ),
             (Phase::Installed(Mode::Bank1), _) if aio::switch_allowed() => (
                 "fpvOS is on the spare bank",
-                "Written and read back. Stock still boots. Switch the AIO to fpvOS when you're ready.",
+                "Written and read back. Stock still boots. Test a start from RAM, then switch the AIO to fpvOS.",
             ),
             (Phase::Installed(Mode::Bank1), _) => ("fpvOS is on the spare bank", "Written and read back. Stock still boots as before."),
             (Phase::Installed(Mode::Install), _) => (
@@ -2010,7 +2016,7 @@ impl FlasherCompanionApp {
             note_box(ui, WARN, |ui| {
                 ui.label(caps("Erase fpvOS's boot record?", 12.0, WARN));
                 ui.label(body(
-                    "The loader erases the flash's last 64 KiB, which hold only that record, and reads it back. The AIO then starts stock. fpvOS stays on its spare bank. Nothing is erased if the record is not there.",
+                    "The loader finds fpvOS's record and stock's, erases the 64 KiB that hold only fpvOS's, and reads both back. The AIO then starts stock. fpvOS stays on its bank, unused. Nothing is erased unless stock's own record is whole.",
                     13.5,
                     TEXT,
                 ));

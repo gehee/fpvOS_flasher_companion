@@ -5,8 +5,10 @@
 //! A port of the AIO RAM kit's `aio-ram.py` (its `diagnose --dtb flash --root
 //! flash --go`, `crashlog` and `stock`), which has run on a unit: the same
 //! frames, the same U-Boot commands in the same order. The RAM start sends no
-//! flash command; back-to-stock sends `sf probe`, `sf read` and one `sf
-//! erase` of the flash's last 64 KiB, which hold nothing but that record.
+//! flash command; back-to-stock sends `sf probe`, two `sf read`s and one `sf
+//! erase`, of the 64 KiB that hold fpvOS's record and nothing else: the
+//! flash's last, or the gpt partition on a unit whose stock runs from bank 1
+//! (there the flash's end holds stock's record, which is never erased).
 //!
 //! The sequences are written against `Uboot`, so a small U-Boot stand-in
 //! (tests) checks every command line they build.
@@ -28,9 +30,14 @@ type Log<'a> = &'a dyn Fn(String);
 
 /// The installed unit's kernel line (its device tree's, as the SPL completes
 /// it), less `mtdparts=`, which this kernel does not use: no initrd, the root
-/// is the squashfs on userapp1.
-pub const FLASH_ROOT_ARGS: &str =
-    "console=ttyS0,1152000 earlycon loglevel=4 mem=128M clk_ignore_unused root=/dev/mtdblock17 rootfstype=squashfs rootwait ro";
+/// is the squashfs on fpvOS's bank, userapp1 (mtdblock17), or userapp0
+/// (mtdblock16) on a unit whose stock runs from bank 1.
+pub fn flash_root_args(fpvos_bank: u8) -> String {
+    format!(
+        "console=ttyS0,1152000 earlycon loglevel=4 mem=128M clk_ignore_unused root=/dev/mtdblock{} rootfstype=squashfs rootwait ro",
+        16 + u32::from(fpvos_bank == 1)
+    )
+}
 
 /// The boot-request word (0x0a106138): 3 asks the SPL for this loader. The
 /// kernel's boot guard counts failed boots in it and sends the third in a row
@@ -79,13 +86,17 @@ impl Unpacked {
 /// (the p1-aio branch at 172ae455).
 const KNOWN_LOGS: &[(usize, u64, u64)] = &[(7_780_452, 0x7c_0000, 0x77_68f8)];
 
-/// fpvOS's boot record: the GPT's backup record, in the flash's last 0x5000
-/// bytes. The last 64 KiB hold nothing else, and a 64 KiB erase suits either
-/// sector size U-Boot may use for this NOR.
+/// The two places a GPT record is in, each read whole as its 64 KiB: record 1
+/// in the flash's last 0x5000 bytes, record 0 at the start of the gpt
+/// partition. One is stock's and the other fpvOS's, and the 64 KiB around
+/// fpvOS's hold nothing else: a 64 KiB erase suits either sector size U-Boot
+/// may use for this NOR.
 const TAIL_OFF: u64 = 0x1ff_0000;
 const TAIL_LEN: usize = 0x1_0000;
 const TAIL_RAM: u64 = 0x24c0_0000;
 const RECORD_OFF: usize = 0xb000;
+const HEAD_OFF: u64 = 0x9_0000;
+const HEAD_RAM: u64 = TAIL_RAM + 0x2_0000;
 
 fn run(u: &mut dyn Uboot, list: &[&str]) -> Result<(), String> {
     list.iter().try_for_each(|c| u.command(c))
@@ -153,13 +164,13 @@ fn checked(u: &mut dyn Uboot, cmd: &str, what: &str, log: Log) -> Result<(), Str
 /// Load the kernel and device tree, set the installed unit's kernel line, and
 /// run `bootm` one stage at a time, checking each; then set the crash trap
 /// and start the kernel. Sends no flash command.
-pub fn start_from_ram(u: &mut dyn Uboot, kernel: &[u8], dtb: &[u8], log: Log) -> Result<(), String> {
+pub fn start_from_ram(u: &mut dyn Uboot, kernel: &[u8], dtb: &[u8], fpvos_bank: u8, log: Log) -> Result<(), String> {
     let unpacked = Unpacked::of(kernel)?;
     u.load("kernel", KERNEL_ADDR, kernel)?;
     u.load("device tree", DTB_ADDR, dtb)?;
     // The kernel line, then fdt_high, initrd_high and bootm_boot_mode, then
     // the addresses: kernel, no initrd ("-"), device tree.
-    set_words(u, "x", FLASH_ROOT_ARGS)?;
+    set_words(u, "x", &flash_root_args(fpvos_bank))?;
     run(
         u,
         &[
@@ -197,21 +208,41 @@ pub fn start_from_ram(u: &mut dyn Uboot, kernel: &[u8], dtb: &[u8], log: Log) ->
     u.command("bootm go $a")
 }
 
-/// What the flash's last 64 KiB hold.
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum Tail {
+/// What 64 KiB of the flash hold, read into RAM.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Area {
     Blank,
-    Record,
+    /// A GPT record's place with 13 entries in use: for the flash's end, its
+    /// last 0x5000 bytes; for the gpt partition, its first 0x5000 (a stamp
+    /// left out). Rebuilt from a few reads and U-Boot's checksums of the rest.
+    /// `alone`: the 64 KiB hold nothing else but fpvOS's stamp, so erasing
+    /// them erases that record and nothing more.
+    Record { image: Vec<u8>, alone: bool },
     Other,
 }
 
-/// Read the flash's last 64 KiB into RAM with U-Boot's `sf read`; say what is
-/// there. Needs `sf probe` first.
-fn tail_state(u: &mut dyn Uboot) -> Result<Tail, String> {
+const USED: usize = 13 * 128;
+const ENTRIES: usize = 128 * 128;
+const AREA: usize = crate::aio_gpt::TAIL_SIZE;
+const RECORD0: usize = crate::aio_gpt::RECORD0_SIZE;
+
+fn ones(n: usize) -> u32 {
+    crate::hash::crc32(&vec![0xff; n])
+}
+
+/// U-Boot's crc32 of `len` bytes of RAM at `addr`.
+fn crc_of(u: &mut dyn Uboot, addr: u64, len: usize) -> Result<u32, String> {
+    u.command(&format!("set e {addr:x}"))?;
+    crc_at(u, "e", len)
+}
+
+/// Read 64 KiB of the flash at `off` to RAM at `ram` with U-Boot's `sf read`.
+/// Needs `sf probe` first.
+fn read_area(u: &mut dyn Uboot, off: u64, ram: u64) -> Result<(), String> {
     run(
         u,
         &[
-            &format!("set d {TAIL_RAM:x}"), "mw.l $d 0 4000", &format!("set o {TAIL_OFF:x}"), &format!("set l {TAIL_LEN:x}"),
+            &format!("set d {ram:x}"), "mw.l $d 0 4000", &format!("set o {off:x}"), &format!("set l {TAIL_LEN:x}"),
             "set k sf read", "set k $k $d $o", "set k $k $l", "run k",
         ],
     )?;
@@ -219,29 +250,65 @@ fn tail_state(u: &mut dyn Uboot) -> Result<Tail, String> {
     if rc != 0 {
         return Err(format!("\"sf read\" failed in U-Boot (return code {rc:#x}). Nothing was erased."));
     }
-    let ones = |n: usize| crate::hash::crc32(&vec![0xff; n]);
-    if crc_at(u, "d", TAIL_LEN)? == ones(TAIL_LEN) {
-        return Ok(Tail::Blank);
-    }
-    // fpvOS's record: nothing before the flash's last 0x5000 bytes; there,
-    // nothing or the stamp fpvOS's updater leaves with an update (STAMP bytes:
-    // what is installed), then nothing up to the record, whose header is in
-    // the last sector.
-    let stamp = u.read(TAIL_RAM + RECORD_OFF as u64, STAMP)?;
-    u.command(&format!("set e {:x}", TAIL_RAM + (RECORD_OFF + STAMP) as u64))?;
-    if crc_at(u, "d", RECORD_OFF)? == ones(RECORD_OFF)
-        && (stamp.iter().all(|&b| b == 0xff) || stamped(&stamp))
-        && crc_at(u, "e", 0xe00 - STAMP)? == ones(0xe00 - STAMP)
-        && u.read(TAIL_RAM + TAIL_LEN as u64 - 0x200, 8)? == b"EFI PART"
-    {
-        return Ok(Tail::Record);
-    }
-    Ok(Tail::Other)
+    Ok(())
 }
 
-/// The stamp fpvOS's updater (nor.c) writes at the start of the flash's last
-/// 0x5000 bytes with an update: "FPVOSHA1", the installed bundle's SHA-256 in
-/// hex, and a CRC-32 of both.
+/// The 128 entries at `addr`: the 13 in use, read, and the rest zero, which
+/// U-Boot's checksum of all of them confirms. None if they are anything else.
+fn entries_at(u: &mut dyn Uboot, addr: u64) -> Result<Option<Vec<u8>>, String> {
+    let mut entries = u.read(addr, USED)?;
+    entries.resize(ENTRIES, 0);
+    Ok((crc_of(u, addr, ENTRIES)? == crate::hash::crc32(&entries)).then_some(entries))
+}
+
+fn stamp_or_blank(s: &[u8]) -> bool {
+    s.iter().all(|&b| b == 0xff) || stamped(s)
+}
+
+/// The flash's last 64 KiB: blank, or a record in the last 0x5000 bytes.
+/// Alone: nothing before those; in them, nothing or the stamp fpvOS's updater
+/// leaves with an update (STAMP bytes: what is installed), then nothing up to
+/// the record. (A stock unit that boots by this record may hold other things
+/// earlier in these 64 KiB: they are then not erased.)
+fn tail_area(u: &mut dyn Uboot) -> Result<Area, String> {
+    read_area(u, TAIL_OFF, TAIL_RAM)?;
+    if crc_of(u, TAIL_RAM, TAIL_LEN)? == ones(TAIL_LEN) {
+        return Ok(Area::Blank);
+    }
+    let at = TAIL_RAM + RECORD_OFF as u64;
+    let stamp = u.read(at, STAMP)?;
+    let gap = crc_of(u, at + STAMP as u64, 0xe00 - STAMP)? == ones(0xe00 - STAMP);
+    let alone = crc_of(u, TAIL_RAM, RECORD_OFF)? == ones(RECORD_OFF) && stamp_or_blank(&stamp) && gap;
+    let Some(entries) = entries_at(u, at + 0xe00)? else { return Ok(Area::Other) };
+    let mut image = stamp;
+    // what is between the stamp and the record: erased, or marked as not
+    image.resize(0xe00, if gap { 0xff } else { 0 });
+    image.extend(entries);
+    image.extend(u.read(TAIL_RAM + TAIL_LEN as u64 - 0x200, 0x200)?);
+    Ok(Area::Record { image, alone })
+}
+
+/// The gpt partition (64 KiB): blank, or record 0 at its start (a sector, the
+/// header's sector, the entries). Alone: after it nothing or fpvOS's stamp,
+/// then nothing. (Stock's own record 0 may be followed by other things: they
+/// are then not erased.)
+fn head_area(u: &mut dyn Uboot) -> Result<Area, String> {
+    read_area(u, HEAD_OFF, HEAD_RAM)?;
+    if crc_of(u, HEAD_RAM, TAIL_LEN)? == ones(TAIL_LEN) {
+        return Ok(Area::Blank);
+    }
+    let stamp = u.read(HEAD_RAM + RECORD0 as u64, STAMP)?;
+    let after = RECORD0 + STAMP;
+    let alone = stamp_or_blank(&stamp) && crc_of(u, HEAD_RAM + after as u64, TAIL_LEN - after)? == ones(TAIL_LEN - after);
+    let Some(entries) = entries_at(u, HEAD_RAM + 0x400)? else { return Ok(Area::Other) };
+    let mut image = u.read(HEAD_RAM, 0x400)?;
+    image.extend(entries);
+    image.resize(AREA, 0xff);
+    Ok(Area::Record { image, alone })
+}
+
+/// The stamp fpvOS's updater (nor.c) writes beside its record with an update:
+/// "FPVOSHA1", the installed bundle's SHA-256 in hex, and a CRC-32 of both.
 const STAMP: usize = 76;
 
 fn stamped(s: &[u8]) -> bool {
@@ -249,6 +316,49 @@ fn stamped(s: &[u8]) -> bool {
         && s.starts_with(b"FPVOSHA1")
         && s[8..72].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && s[72..] == crate::hash::crc32(&s[..72]).to_le_bytes()
+}
+
+/// Which record is fpvOS's, if the unit starts fpvOS.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Fpvos {
+    /// Record 1 at the flash's end: stock is on bank 0, by record 0.
+    Tail,
+    /// Record 0 in the gpt partition: stock is on bank 1, by record 1.
+    Head,
+}
+
+/// What the two areas say, as stock's SPL would read them. Ok(Some): fpvOS is
+/// selected, by that record, which is exactly the one made from the unit's
+/// own stock record (aio_gpt) while the stock record is whole, and is alone
+/// in its 64 KiB; erasing those leaves stock's, valid, to boot. Ok(None): stock is selected, by a valid
+/// record, and the other place is blank. Err: anything else; nothing is to
+/// be erased.
+fn fpvos_record(head: &Area, tail: &Area) -> Result<Option<Fpvos>, &'static str> {
+    use crate::aio_gpt::{generation, head_for, spl_valid, tail_for};
+    let (r0, head_alone, t, tail_alone) = match (head, tail) {
+        (Area::Other, _) => return Err("The gpt partition holds something other than a boot record"),
+        (_, Area::Other) => return Err("The end of the flash holds something other than a boot record"),
+        (Area::Blank, Area::Blank) => return Err("The AIO has no boot record at all"),
+        (Area::Record { image: r0, .. }, Area::Blank) => {
+            return if spl_valid(&r0[0x200..0x400], &r0[0x400..RECORD0], false) { Ok(None) } else { Err("GPT record 0 is not whole, and there is no other") };
+        }
+        (Area::Blank, Area::Record { image: t, .. }) => {
+            return if spl_valid(&t[AREA - 0x200..], &t[0xe00..AREA - 0x200], true) { Ok(None) } else { Err("GPT record 1 is not whole, and there is no other") };
+        }
+        (Area::Record { image: r0, alone: a0 }, Area::Record { image: t, alone: a1 }) => (r0, *a0, t, *a1),
+    };
+    let (h0, h1) = (&r0[0x200..0x400], &t[AREA - 0x200..]);
+    if !spl_valid(h0, &r0[0x400..RECORD0], false) || !spl_valid(h1, &t[0xe00..AREA - 0x200], true) {
+        return Err("One of the AIO's two boot records is not whole");
+    }
+    // fpvOS's is the newer one, made from the other, which must be stock's.
+    if tail_alone && generation(h1) > generation(h0) && tail_for(&r0[..RECORD0]).is_ok_and(|made| made[0xe00..] == t[0xe00..]) {
+        return Ok(Some(Fpvos::Tail));
+    }
+    if head_alone && generation(h0) > generation(h1) && head_for(t).is_ok_and(|made| made[..RECORD0] == r0[..RECORD0]) {
+        return Ok(Some(Fpvos::Head));
+    }
+    Err("The AIO's two boot records are not stock's and the one fpvOS makes from it")
 }
 
 /// From the loader: erase fpvOS's boot record, so the SPL boots stock's bank.
@@ -259,30 +369,44 @@ pub fn back_to_stock(u: &mut dyn Uboot, check: bool, log: Log) -> Result<&'stati
     if rc != 0 {
         return Err(format!("\"sf probe\" failed in U-Boot (return code {rc:#x}). Nothing was erased."));
     }
-    match tail_state(u)? {
-        Tail::Blank => {
-            log("the end of the flash is erased: no fpvOS boot record".into());
+    let (head, tail) = (head_area(u)?, tail_area(u)?);
+    let which = match fpvos_record(&head, &tail) {
+        Ok(None) => {
+            log("one whole boot record, stock's, and the other place erased: no fpvOS boot record".into());
             return Ok("The AIO has no fpvOS boot record: it already starts stock. Unplug it for five seconds.");
         }
-        Tail::Other => {
-            return Err("The end of the flash holds something other than fpvOS's boot record: not erasing it. Send the log.".into())
-        }
-        Tail::Record => log("found fpvOS's boot record (the AIO starts fpvOS)".into()),
-    }
+        Ok(Some(which)) => which,
+        Err(why) => return Err(format!("{why}: not erasing anything. Send the log.")),
+    };
+    let (off, what) = match which {
+        Fpvos::Tail => (TAIL_OFF, "the last 64 KiB of the flash"),
+        Fpvos::Head => (HEAD_OFF, "the gpt partition"),
+    };
+    log(format!(
+        "found fpvOS's boot record in {what} (the AIO starts fpvOS); stock's is {}, whole",
+        if which == Fpvos::Tail { "GPT record 0, in the gpt partition" } else { "GPT record 1, at the end of the flash" }
+    ));
     if check {
         return Ok("The AIO has fpvOS's boot record: it starts fpvOS. Nothing was erased.");
     }
-    log(format!("erasing the last 64 KiB of the flash ({TAIL_OFF:#x}, {TAIL_LEN:#x})"));
+    log(format!("erasing {what} ({off:#x}, {TAIL_LEN:#x})"));
+    run(u, &[&format!("set o {off:x}"), &format!("set l {TAIL_LEN:x}")])?;
     u.command("sf erase $o $l")?;
     std::thread::sleep(ERASE_WAIT);
     let rc = status(u)?;
     if rc != 0 {
         return Err(format!("\"sf erase\" failed in U-Boot (return code {rc:#x}). Run it again; the log says what the flash holds."));
     }
-    if tail_state(u)? != Tail::Blank {
+    // Read back: fpvOS's record gone, stock's as it was.
+    let (head_now, tail_now) = (head_area(u)?, tail_area(u)?);
+    let (erased, kept, was) = if which == Fpvos::Tail { (&tail_now, &head_now, &head) } else { (&head_now, &tail_now, &tail) };
+    if *erased != Area::Blank {
         return Err("fpvOS's boot record does not read back erased. Run it again.".into());
     }
-    log("erased and read back blank".into());
+    if kept != was || fpvos_record(&head_now, &tail_now) != Ok(None) {
+        return Err("Stock's boot record does not read back as it was. Do not unplug the AIO: save the log and send it.".into());
+    }
+    log("erased and read back blank; stock's boot record reads back whole".into());
     Ok("fpvOS's boot record is erased. Unplug the AIO for five seconds: it starts stock.")
 }
 
@@ -478,12 +602,12 @@ fn ram_boot(password: &str, report: &Report) -> Result<String, String> {
     let (kernel, dtb) = images(bundle)?;
     let unpacked = Unpacked::of(kernel)?;
     let total = bundle.len();
-    crate::aio::enter_loader(password, bundle, &mut |n| crate::aio::report_note(n, total, report))?;
+    let fpvos_bank = crate::aio::enter_loader(password, bundle, &mut |n| crate::aio::report_note(n, total, report))?;
     report(Update::Step(Step::Reboot));
     let link = open_loader(true, report)?;
     report(Update::Step(Step::Load));
     let log = |s: String| report(Update::Status(s));
-    start_from_ram(&mut Real { link: &link, report }, kernel, dtb, &log)
+    start_from_ram(&mut Real { link: &link, report }, kernel, dtb, fpvos_bank, &log)
         .map_err(|e| if e.contains("Unplug") { e } else { format!("{e} Nothing was written to the flash. {TO_STOCK}") })?;
     drop(link);
     report(Update::Step(Step::Boot));
@@ -570,6 +694,8 @@ mod tests {
         env: HashMap<String, String>,
         ram: HashMap<u64, u8>,
         flash_tail: Vec<u8>,
+        /// The gpt partition's 64 KiB.
+        flash_head: Vec<u8>,
         last_rc: u32,
         boot_word: u32,
         log: Vec<String>,
@@ -581,7 +707,7 @@ mod tests {
 
     impl Sim {
         fn new() -> Sim {
-            Sim { env: HashMap::new(), ram: HashMap::new(), flash_tail: vec![0xff; TAIL_LEN], last_rc: 0, boot_word: 0, log: Vec::new(), fail: None, probed: false, image: None }
+            Sim { env: HashMap::new(), ram: HashMap::new(), flash_tail: vec![0xff; TAIL_LEN], flash_head: vec![0xff; TAIL_LEN], last_rc: 0, boot_word: 0, log: Vec::new(), fail: None, probed: false, image: None }
         }
         fn expand(&self, s: &str) -> String {
             let (mut out, b, mut i) = (String::new(), s.as_bytes(), 0);
@@ -684,16 +810,25 @@ mod tests {
                 }
                 ["sf", "read", to, off, len] => {
                     assert!(self.probed);
-                    assert_eq!((Self::hex(off), Self::hex(len) as usize), (TAIL_OFF, TAIL_LEN));
-                    let t = self.flash_tail.clone();
+                    assert_eq!(Self::hex(len) as usize, TAIL_LEN);
+                    let t = match Self::hex(off) {
+                        TAIL_OFF => self.flash_tail.clone(),
+                        HEAD_OFF => self.flash_head.clone(),
+                        other => panic!("read of {other:#x}"),
+                    };
                     self.store(Self::hex(to), &t);
                     0
                 }
                 ["sf", "erase", off, len] => {
                     assert!(self.probed);
-                    assert_eq!((Self::hex(off), Self::hex(len) as usize), (TAIL_OFF, TAIL_LEN), "only the last 64 KiB may be erased");
+                    assert_eq!(Self::hex(len) as usize, TAIL_LEN);
+                    let area = match Self::hex(off) {
+                        TAIL_OFF => &mut self.flash_tail,
+                        HEAD_OFF => &mut self.flash_head,
+                        other => panic!("erase of {other:#x}: only the two record areas exist here"),
+                    };
                     if self.fail != Some("erase") {
-                        self.flash_tail = vec![0xff; TAIL_LEN];
+                        *area = vec![0xff; TAIL_LEN];
                     }
                     u32::from(self.fail == Some("erase"))
                 }
@@ -753,9 +888,14 @@ mod tests {
         let u = Unpacked::of(&k).unwrap();
         assert_eq!((u.len, u.image_size), (300, 0x1000));
         sim.image = Some((u.len, u.crc));
-        start_from_ram(&mut sim, &k, &d, &quiet).unwrap();
+        start_from_ram(&mut sim, &k, &d, 1, &quiet).unwrap();
         // the kernel line, word for word, and the settings bootm needs
-        assert_eq!(sim.env["bootargs"], FLASH_ROOT_ARGS);
+        assert_eq!(sim.env["bootargs"], flash_root_args(1));
+        assert!(flash_root_args(1).contains("root=/dev/mtdblock17 ") && flash_root_args(0).contains("root=/dev/mtdblock16 "));
+        let mut sim0 = Sim::new();
+        sim0.image = Some((u.len, u.crc));
+        start_from_ram(&mut sim0, &k, &d, 0, &quiet).unwrap();
+        assert_eq!(sim0.env["bootargs"], flash_root_args(0));
         assert_eq!(sim.env["fdt_high"], "ffffffffffffffff");
         assert_eq!(sim.env["initrd_high"], "ffffffffffffffff");
         assert_eq!(sim.env["bootm_boot_mode"], "nosec");
@@ -780,68 +920,173 @@ mod tests {
             let u = Unpacked::of(&k).unwrap();
             sim.image = Some((u.len, u.crc));
             sim.fail = Some(fail);
-            let err = start_from_ram(&mut sim, &k, &d, &quiet).unwrap_err();
+            let err = start_from_ram(&mut sim, &k, &d, 1, &quiet).unwrap_err();
             assert!(err.contains("Nothing was"), "{fail}: {err}");
             assert!(!sim.log.iter().any(|l| l.starts_with("bootm go")), "{fail}: started anyway");
             assert_eq!(sim.boot_word, 0, "{fail}: the trap was set");
         }
     }
 
-    fn record() -> Vec<u8> {
-        let mut t = vec![0xff; TAIL_LEN];
-        for b in &mut t[RECORD_OFF + 0xe00..] {
-            *b = 0x5a;
-        }
-        t[TAIL_LEN - 0x200..TAIL_LEN - 0x200 + 8].copy_from_slice(b"EFI PART");
-        t
-    }
+    use crate::aio_gpt::{STOCK1_HEAD, STOCK1_TAIL, STOCK_RECORD0, STOCK_TAIL};
 
-    #[test]
-    fn back_to_stock_erases_only_fpvos_boot_record() {
-        // the record is there: erased, read back blank
+    /// 64 KiB with `image` at its start (the gpt partition) or its end (the
+    /// flash's last).
+    fn head_of(image: &[u8]) -> Vec<u8> {
+        let mut a = image.to_vec();
+        a.resize(TAIL_LEN, 0xff);
+        a
+    }
+    fn tail_of(image: &[u8]) -> Vec<u8> {
+        let mut a = vec![0xff; TAIL_LEN - image.len()];
+        a.extend(image);
+        a
+    }
+    /// A unit that starts fpvOS: the usual one (stock on bank 0 by record 0,
+    /// fpvOS's record at the flash's end), or the other way round (stock on
+    /// bank 1 by record 1, fpvOS's record 0 in the gpt partition).
+    fn unit(stock_bank: u8) -> Sim {
         let mut sim = Sim::new();
-        sim.flash_tail = record();
-        let said = back_to_stock(&mut sim, false, &quiet).unwrap();
-        assert!(said.contains("erased") && sim.flash_tail.iter().all(|&b| b == 0xff));
-        assert_eq!(sim.log.iter().filter(|l| l.starts_with("sf erase")).count(), 1);
-        // check only: reported, nothing erased
-        let mut sim = Sim::new();
-        sim.flash_tail = record();
-        assert!(back_to_stock(&mut sim, true, &quiet).unwrap().contains("Nothing was erased"));
-        assert_eq!(sim.flash_tail, record());
-        // already blank: nothing to do, no erase sent
-        let mut sim = Sim::new();
-        assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("already starts stock"));
-        assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")));
-        // something else there: refused, no erase sent
-        let mut sim = Sim::new();
-        sim.flash_tail = vec![0x11; TAIL_LEN];
-        assert!(back_to_stock(&mut sim, false, &quiet).unwrap_err().contains("not erasing"));
-        assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")));
-        // the record as fpvOS's updater leaves it, with its stamp: erased too
+        (sim.flash_head, sim.flash_tail) = if stock_bank == 0 { (head_of(STOCK_RECORD0), tail_of(STOCK_TAIL)) } else { (head_of(STOCK1_HEAD), tail_of(STOCK1_TAIL)) };
+        sim
+    }
+    fn erases(sim: &Sim) -> Vec<&String> {
+        sim.log.iter().filter(|l| l.starts_with("sf erase")).collect()
+    }
+    fn stamp() -> Vec<u8> {
         let mut stamp = b"FPVOSHA1".to_vec();
         stamp.extend(crate::hash::sha256(b"a bundle").as_bytes());
         let crc = crate::hash::crc32(&stamp);
         stamp.extend(crc.to_le_bytes());
-        let mut sim = Sim::new();
-        sim.flash_tail = record();
-        sim.flash_tail[RECORD_OFF..RECORD_OFF + STAMP].copy_from_slice(&stamp);
-        assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("erased"));
-        assert!(sim.flash_tail.iter().all(|&b| b == 0xff));
-        // anything else there, or elsewhere before the record: refused
-        for (at, byte) in [(RECORD_OFF + 3, b'x'), (RECORD_OFF + 72, 0), (RECORD_OFF + STAMP, 0), (RECORD_OFF + 0xdff, 0), (RECORD_OFF - 1, 0), (0, 0)] {
-            let mut sim = Sim::new();
-            sim.flash_tail = record();
-            sim.flash_tail[RECORD_OFF..RECORD_OFF + STAMP].copy_from_slice(&stamp);
-            sim.flash_tail[at] = byte;
-            assert!(back_to_stock(&mut sim, false, &quiet).unwrap_err().contains("not erasing"), "{at:#x}");
-            assert!(!sim.log.iter().any(|l| l.starts_with("sf erase")), "{at:#x}");
+        stamp
+    }
+    const BLANK: [u8; TAIL_LEN] = [0xff; TAIL_LEN];
+
+    #[test]
+    fn back_to_stock_erases_only_fpvos_boot_record() {
+        // the usual unit: fpvOS's record is the flash's end; record 0 is stock's
+        let mut sim = unit(0);
+        let said = back_to_stock(&mut sim, false, &quiet).unwrap();
+        assert!(said.contains("erased") && sim.flash_tail == BLANK);
+        assert_eq!(erases(&sim), ["sf erase 1ff0000 10000"]);
+        assert!(sim.flash_head == head_of(STOCK_RECORD0), "stock's record 0 is as it was");
+        // the other way round: fpvOS's record is record 0, in the gpt
+        // partition; the flash's end is stock's, and is never erased
+        let mut sim = unit(1);
+        let said = back_to_stock(&mut sim, false, &quiet).unwrap();
+        assert!(said.contains("erased") && sim.flash_head == BLANK);
+        assert_eq!(erases(&sim), ["sf erase 90000 10000"]);
+        assert!(sim.flash_tail == tail_of(STOCK1_TAIL), "stock's record 1 is as it was");
+        for bank in [0, 1] {
+            // check only: reported, nothing erased
+            let mut sim = unit(bank);
+            let (head, tail) = (sim.flash_head.clone(), sim.flash_tail.clone());
+            assert!(back_to_stock(&mut sim, true, &quiet).unwrap().contains("Nothing was erased"));
+            assert!(erases(&sim).is_empty() && sim.flash_head == head && sim.flash_tail == tail);
+            // stock already selected (fpvOS's place blank): nothing to do
+            let mut sim = unit(bank);
+            if bank == 0 { sim.flash_tail = BLANK.to_vec() } else { sim.flash_head = BLANK.to_vec() }
+            assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("already starts stock"));
+            assert!(erases(&sim).is_empty());
+            // the record as fpvOS's updater leaves it, with its stamp: erased too
+            let mut sim = unit(bank);
+            if bank == 0 { sim.flash_tail[RECORD_OFF..RECORD_OFF + STAMP].copy_from_slice(&stamp()) } else { sim.flash_head[RECORD0..RECORD0 + STAMP].copy_from_slice(&stamp()) }
+            assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("erased"));
+            assert_eq!(erases(&sim).len(), 1);
+            assert!(if bank == 0 { sim.flash_tail == BLANK && sim.flash_head == head_of(STOCK_RECORD0) } else { sim.flash_head == BLANK && sim.flash_tail == tail_of(STOCK1_TAIL) });
+            // the erase fails: said so, not reported as done
+            let mut sim = unit(bank);
+            sim.fail = Some("erase");
+            assert!(back_to_stock(&mut sim, false, &quiet).is_err());
         }
-        // the erase fails: said so, not reported as done
+    }
+
+    /// Nothing is erased unless one record is stock's, whole, and the other
+    /// exactly the one fpvOS makes from it. Above all: never a unit's only
+    /// whole record, and never stock's.
+    #[test]
+    fn back_to_stock_refuses_whatever_it_does_not_know() {
+        let refused = |sim: &mut Sim, what: &str| {
+            let (head, tail) = (sim.flash_head.clone(), sim.flash_tail.clone());
+            let e = back_to_stock(sim, false, &quiet).expect_err(what);
+            assert!(e.contains("not erasing anything"), "{what}: {e}");
+            assert!(erases(sim).is_empty() && sim.flash_head == head && sim.flash_tail == tail, "{what}");
+        };
+        let tail_at = TAIL_LEN - AREA;
+        // (in the gpt partition?, offset, value)
+        let usual: &[(bool, usize, u8, &str)] = &[
+            (false, RECORD_OFF + 3, b'x', "a stamp that is not one"),
+            (false, RECORD_OFF + STAMP, 0, "something after the stamp"),
+            (false, RECORD_OFF - 1, 0, "something before the last 0x5000 bytes"),
+            (false, 0, 0, "something at the start of the last 64 KiB"),
+            (false, tail_at + 0xe00 + 40, 0x55, "fpvOS's entries changed"),
+            (false, tail_at + 0xe00 + 20 * 128, 0x55, "an unused entry of fpvOS's record"),
+            (false, TAIL_LEN - 0x200 + 20, 3, "fpvOS's header changed"),
+            (true, 0x200 + 56, 0x55, "stock's record 0 not whole: erasing fpvOS's would leave none"),
+            (true, 0x400 + 16, 0x55, "stock's entries not whole"),
+        ];
+        for &(in_head, at, value, what) in usual {
+            let mut sim = unit(0);
+            if in_head { sim.flash_head[at] = value } else { sim.flash_tail[at] = value }
+            refused(&mut sim, what);
+        }
+        let other: &[(bool, usize, u8, &str)] = &[
+            (false, tail_at + 0xe00 + 16, 0x55, "stock's record 1 not whole: erasing fpvOS's would leave none"),
+            (false, TAIL_LEN - 0x200 + 56, 0x55, "stock's header not whole"),
+            (false, tail_at + 0x100, 0, "something before stock's record 1"),
+            (true, 0x400 + 40, 0x55, "fpvOS's entries changed"),
+            (true, 0x200 + 20, 3, "fpvOS's header changed"),
+            (true, 0x400 + 20 * 128, 0x55, "an unused entry of fpvOS's record"),
+            (true, RECORD0 + 3, b'x', "a stamp that is not one"),
+            (true, RECORD0 + STAMP, 0, "something after the stamp"),
+            (true, 0x8000, 0, "something later in the gpt partition"),
+        ];
+        for &(in_head, at, value, what) in other {
+            let mut sim = unit(1);
+            if in_head { sim.flash_head[at] = value } else { sim.flash_tail[at] = value }
+            refused(&mut sim, what);
+        }
+        // Beside stock's own record, in the 64 KiB that are not erased,
+        // other things may be: fpvOS's record is erased all the same.
+        let mut sim = unit(0);
+        sim.flash_head[RECORD0 + 5] = 0;
+        sim.flash_head[0x8000] = 0x33;
+        let head = sim.flash_head.clone();
+        assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("erased"));
+        assert!(erases(&sim) == ["sf erase 1ff0000 10000"] && sim.flash_head == head && sim.flash_tail == BLANK);
+        let mut sim = unit(1);
+        sim.flash_tail[0x2000] = 0x33;
+        let tail = sim.flash_tail.clone();
+        assert!(back_to_stock(&mut sim, false, &quiet).unwrap().contains("erased"));
+        assert!(erases(&sim) == ["sf erase 90000 10000"] && sim.flash_tail == tail && sim.flash_head == BLANK);
+        // a record that is another unit's (its GUIDs), whole by its own CRCs
+        let mut head = STOCK1_HEAD.to_vec();
+        head[0x200 + 56] ^= 0x55;
+        let crc = {
+            let mut h = head[0x200..0x200 + 92].to_vec();
+            h[16..20].fill(0);
+            crate::hash::crc32(&h)
+        };
+        head[0x200 + 16..0x200 + 20].copy_from_slice(&crc.to_le_bytes());
+        let mut sim = unit(1);
+        sim.flash_head = head_of(&head);
+        refused(&mut sim, "a whole record 0 that is not this unit's");
+        // two stock records, no fpvOS; nothing at all; only noise
+        let mut sim = unit(0);
+        sim.flash_tail = tail_of(STOCK1_TAIL);
+        refused(&mut sim, "both records stock's");
+        refused(&mut Sim::new(), "no record at all");
         let mut sim = Sim::new();
-        sim.flash_tail = record();
-        sim.fail = Some("erase");
-        assert!(back_to_stock(&mut sim, false, &quiet).is_err());
+        sim.flash_tail = vec![0x11; TAIL_LEN];
+        refused(&mut sim, "noise at the end, nothing else");
+        let mut sim = unit(1);
+        sim.flash_head = vec![0x11; TAIL_LEN];
+        refused(&mut sim, "noise in the gpt partition");
+        // what an older version took for a record (its signature alone)
+        let mut sim = unit(0);
+        sim.flash_tail = vec![0xff; TAIL_LEN];
+        sim.flash_tail[RECORD_OFF + 0xe00..].fill(0x5a);
+        sim.flash_tail[TAIL_LEN - 0x200..TAIL_LEN - 0x200 + 8].copy_from_slice(b"EFI PART");
+        refused(&mut sim, "something with a GPT signature");
     }
 
     #[test]
