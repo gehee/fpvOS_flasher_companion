@@ -1487,7 +1487,7 @@ impl FlasherCompanionApp {
             ),
             (Phase::Installed(Mode::Bank1), _) if aio::switch_allowed() => (
                 "fpvOS is on the spare bank",
-                "Written and read back. Stock still boots. Test a start from RAM, then switch the AIO to fpvOS.",
+                "Written and read back. Stock still boots. Switch the AIO to fpvOS when you're ready.",
             ),
             (Phase::Installed(Mode::Bank1), _) => ("fpvOS is on the spare bank", "Written and read back. Stock still boots as before."),
             (Phase::Installed(Mode::Install), _) => (
@@ -2034,7 +2034,7 @@ impl FlasherCompanionApp {
         note_box(ui, WARN, |ui| {
             ui.label(caps("Install fpvOS and switch the AIO to it?", 12.0, WARN));
             ui.label(body(
-                "fpvOS is written to the spare bank and read back; then the AIO is switched to it and restarted: it starts fpvOS instead of stock. Stock stays on its own bank. If fpvOS does not come up on USB, the way back may need the serial console.",
+                "fpvOS is written to the spare bank and read back; then the AIO is switched to it and restarted: it starts fpvOS instead of stock. Stock stays on its own bank. If fpvOS crashes or hangs as it starts, the AIO falls back to its USB loader after three tries, and this app brings stock back from there.",
                 13.5,
                 TEXT,
             ));
@@ -2115,11 +2115,6 @@ impl FlasherCompanionApp {
             }
             Mode::Bank1 if aio::switch_allowed() => {
                 if !self.confirm_switch {
-                    if button(ui, "Test start from RAM  (writes nothing)", Look::Outline, self.aio_ready(), full) {
-                        self.start_aio(ctx, Mode::RamBoot);
-                        return;
-                    }
-                    ui.add_space(8.0);
                     if button(ui, "Switch to fpvOS", Look::Solid, self.aio_ready(), full) {
                         self.confirm_switch = true;
                     }
@@ -2127,7 +2122,7 @@ impl FlasherCompanionApp {
                     note_box(ui, WARN, |ui| {
                         ui.label(caps("Switch the AIO to fpvOS?", 12.0, WARN));
                         ui.label(body(
-                            "From the next power cycle the AIO starts fpvOS instead of stock. Stock stays on its own bank. If fpvOS does not come up on USB, the way back may need the serial console.",
+                            "From the next power cycle the AIO starts fpvOS instead of stock. Stock stays on its own bank. If fpvOS crashes or hangs as it starts, the AIO falls back to its USB loader after three tries, and this app brings stock back from there.",
                             13.5,
                             TEXT,
                         ));
@@ -2148,11 +2143,6 @@ impl FlasherCompanionApp {
                 }
             }
             Mode::Bank1 => {
-                if button(ui, "Test start from RAM  (writes nothing)", Look::Solid, self.aio_ready(), full) {
-                    self.start_aio(ctx, Mode::RamBoot);
-                    return;
-                }
-                ui.add_space(10.0);
                 note_box(ui, DATA, |ui| {
                     ui.label(body(
                         "Switching the AIO to fpvOS comes once it has been proven on a unit. Until then the AIO keeps starting stock, with fpvOS ready on its spare bank.",

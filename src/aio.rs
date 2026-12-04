@@ -388,12 +388,6 @@ fn bundle_for_unit<L: FrameLink + 'static>(
 
 /// Run one install step on the stock AIO plugged in over USB. Ok: what the
 /// installer said, and the step that was run.
-///
-/// The whole install (`Install`) on a unit whose stock runs from bank 1 is
-/// its first stage only, the write of bank 0: no such unit has started fpvOS
-/// yet, so it is not selected before a start from RAM has shown that it
-/// starts there and that this app can drive that unit's USB loader, which is
-/// the way back. The window then offers that test, and the switch after it.
 pub fn run_usb(password: &str, bundle: &[u8], mode: Mode, on_note: &mut dyn FnMut(Note)) -> Result<(Output, Mode), String> {
     check_bundle(bundle)?;
     if mode.switches() && !switch_allowed() {
@@ -409,12 +403,7 @@ pub fn run_usb(password: &str, bundle: &[u8], mode: Mode, on_note: &mut dyn FnMu
     let addrs = [TunnelConfig::stock_aio(), TunnelConfig::stock_aio_other()];
     let mut open = || open_link().map(|l| { let d = l.describe(); (l, d) });
     let (bundle, fpvos_bank) = bundle_for_unit(&mut open, &addrs, password, bundle, on_note)?;
-    let mode = if mode == Mode::Install && fpvos_bank == 0 {
-        on_note(Note::Status("A unit that runs stock from bank 1 is new to fpvOS: this run writes fpvOS to bank 0 and stops there, with stock still selected. Test a start from RAM next, then switch."));
-        Mode::Bank1
-    } else {
-        mode
-    };
+    on_note(Note::Status(&format!("fpvOS goes to bank {fpvos_bank}, the one stock is not on")));
     let mut lines: Vec<String> = Vec::new();
     let result = connect_and_run(&mut open, &addrs, password, Some(&bundle), &command(mode), &mut |n| {
         if let Note::Ssh(Event::Line(l)) = &n {
