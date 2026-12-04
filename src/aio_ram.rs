@@ -650,6 +650,162 @@ fn loader_stock(report: &Report) -> Result<String, String> {
     back_to_stock(&mut Real { link: &link, report }, false, &log).map(String::from)
 }
 
+// ---- From fpvOS to the USB loader ---------------------------------------------
+//
+// fpvOS's updater does the return to stock itself, but an older one refuses a
+// unit it does not know (the updater of 2026.11.beta1+gc22771b7, on a unit
+// whose stock runs from bank 1). Such an fpvOS has no command that starts the
+// USB loader, and no /dev/mem for the boot-request word. What it has is the
+// boot guard (fpvOS boot/p1-bootguard.S): a kernel that crashes three times in
+// a row starts the USB loader instead of fpvOS. So the app logs in to fpvOS
+// over its USB network (its defaults: 192.168.2.1, root/root), checks it is
+// fpvOS on a P1 AIO, and has the kernel crash (sysrq "c"; it restarts 5 s
+// later) until the loader appears. A crash writes nothing: fpvOS runs from
+// RAM, with nothing mounted from the flash for writing. A clean restart in
+// between starts the count over, which only costs another round. Then the
+// loader's own back to stock, which erases only fpvOS's record.
+
+/// fpvOS on a P1 AIO, on its USB network: address and root's password.
+const FPVOS_SSH: &str = "192.168.2.1:22";
+const FPVOS_PASSWORD: &str = "root";
+const SAYS_CRASHING: &str = "fpvOS P1 AIO: its kernel crashes now, on purpose";
+
+/// What runs on fpvOS: only on a P1 AIO running fpvOS, the crash.
+pub const CRASH_COMMAND: &str = "PATH=/sbin:/usr/sbin:/bin:/usr/bin; \
+    tr '\\000' '\\n' < /proc/device-tree/compatible | grep -qx 'betafpv,p1-aio' && [ -s /etc/fpvos-version ] || \
+    { echo 'not fpvOS on a P1 AIO: nothing done'; exit 3; }; \
+    echo 'fpvOS P1 AIO: its kernel crashes now, on purpose'; sync; sleep 1; echo c > /proc/sysrq-trigger";
+
+/// How long to give a crashed unit to restart, as fpvOS or as the loader.
+const RESTART_WAIT: Duration = Duration::from_secs(150);
+/// Crashes tried before giving up: three should do; one more for a count
+/// started over by a clean restart.
+const CRASHES: u32 = 4;
+
+/// What fpvos_to_loader needs of the world (tests stand in for it).
+pub trait Reach {
+    /// Is the USB loader (1d6b:0100) on USB?
+    fn loader(&mut self) -> bool;
+    /// Run CRASH_COMMAND on fpvOS over SSH, once its SSH answers. Ok: the
+    /// lines it printed, whether the session ended cleanly or was cut by the
+    /// crash. Err: it could not be reached.
+    fn crash(&mut self) -> Result<Vec<String>, String>;
+    fn pause(&mut self, d: Duration);
+}
+
+/// Crash fpvOS until the USB loader appears. Ok when it is there.
+pub fn fpvos_to_loader(r: &mut dyn Reach, log: Log) -> Result<(), String> {
+    for round in 1..=CRASHES {
+        if r.loader() {
+            log("the USB loader is on USB".into());
+            return Ok(());
+        }
+        log(format!("crash {round}: logging in to fpvOS at {FPVOS_SSH}"));
+        let lines = r.crash().map_err(|e| {
+            format!("fpvOS could not be reached over its USB network ({e}). Nothing was changed: the unit still runs fpvOS.")
+        })?;
+        for l in &lines {
+            log(format!("fpvOS: {l}"));
+        }
+        if !lines.iter().any(|l| l.trim() == SAYS_CRASHING) {
+            return Err("The unit at 192.168.2.1 did not say it is fpvOS on a P1 AIO: nothing was done to it. Send the log.".into());
+        }
+        log(format!("crash {round}: the kernel crashed; waiting for the unit to restart"));
+        // the crash, the 5 s before the restart, then the SPL's choice
+        r.pause(Duration::from_secs(10));
+        let mut waited = Duration::from_secs(10);
+        while waited < RESTART_WAIT {
+            if r.loader() {
+                log(format!("the USB loader is on USB, after {round} crash(es)"));
+                return Ok(());
+            }
+            r.pause(Duration::from_secs(3));
+            waited += Duration::from_secs(3);
+            // fpvOS again once its SSH answers: the next round's login
+            // waits for that itself
+            if waited >= Duration::from_secs(25) {
+                break;
+            }
+        }
+    }
+    if r.loader() {
+        return Ok(());
+    }
+    Err(format!("The USB loader did not appear after {CRASHES} crashes. Nothing was written: the unit still starts fpvOS. Send the log."))
+}
+
+struct RealReach<'a> {
+    report: &'a Report<'a>,
+}
+
+impl Reach for RealReach<'_> {
+    fn loader(&mut self) -> bool {
+        crate::loader::present().2
+    }
+    fn crash(&mut self) -> Result<Vec<String>, String> {
+        use std::net::{SocketAddr, TcpStream};
+        let addr: SocketAddr = FPVOS_SSH.parse().unwrap();
+        // fpvOS starts its SSH some seconds after it is on USB
+        let deadline = Instant::now() + RESTART_WAIT;
+        let stream = loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() >= deadline => return Err(format!("{FPVOS_SSH}: {e}")),
+                Err(_) => {
+                    if self.loader() {
+                        return Ok(vec![SAYS_CRASHING.into()]);
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        };
+        let mut lines = Vec::new();
+        let result = crate::ssh::run(stream, "root", FPVOS_PASSWORD, CRASH_COMMAND, None, &mut |e| {
+            match e {
+                crate::ssh::Event::HostKey(k) => (self.report)(Update::Status(format!("fpvOS's SSH: host key SHA256 {k}"))),
+                crate::ssh::Event::Line(l) => lines.push(l.to_string()),
+                _ => {}
+            }
+        });
+        match result {
+            // the crash ends the session as it is: no clean end expected
+            _ if lines.iter().any(|l| l.trim() == SAYS_CRASHING) => Ok(lines),
+            Ok(_) => Ok(lines),
+            Err(e) if lines.is_empty() => Err(e),
+            Err(_) => Ok(lines),
+        }
+    }
+    fn pause(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Into the USB loader from fpvOS: by the updater's own request where the
+/// image has it (one clean restart), else by the crashes.
+fn fpvos_loader_stock(report: &Report) -> Result<String, String> {
+    report(Update::Step(Step::Connect));
+    let log = |s: String| report(Update::Status(s));
+    let mut reach = RealReach { report };
+    match crate::install::ask_for_loader(&log) {
+        Ok(()) => {
+            log("asked fpvOS to restart into the USB loader; waiting for it".into());
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while Instant::now() < deadline && !reach.loader() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            if !reach.loader() {
+                log("the USB loader did not appear within 90 s; trying the crashes".into());
+            }
+        }
+        Err(e) => log(format!("fpvOS has no USB loader restart ({e}); reaching it by crashes instead")),
+    }
+    fpvos_to_loader(&mut reach, &log)?;
+    report(Update::Step(Step::Reboot));
+    let link = open_loader(false, report)?;
+    report(Update::Step(Step::Switch));
+    back_to_stock(&mut Real { link: &link, report }, false, &log).map(String::from)
+}
+
 fn loader_log(report: &Report) -> Result<String, String> {
     // the kernel that was started: this session's bundle, else the release
     // the catalog offers (the one a RAM start from this app would have used)
@@ -667,6 +823,7 @@ pub fn run_gui(password: &str, mode: Mode, report: &Report) -> bool {
         Mode::RamBoot => ram_boot(password, report),
         Mode::LoaderStock => loader_stock(report),
         Mode::LoaderLog => loader_log(report),
+        Mode::FpvosLoaderStock => fpvos_loader_stock(report),
         _ => Err("internal: not a loader step".into()),
     };
     match result {
@@ -1087,6 +1244,65 @@ mod tests {
         sim.flash_tail[RECORD_OFF + 0xe00..].fill(0x5a);
         sim.flash_tail[TAIL_LEN - 0x200..TAIL_LEN - 0x200 + 8].copy_from_slice(b"EFI PART");
         refused(&mut sim, "something with a GPT signature");
+    }
+
+    /// The world as fpvos_to_loader sees it: the loader appears after
+    /// `needed` crashes; `said` is what fpvOS prints.
+    struct World {
+        crashes: u32,
+        needed: u32,
+        said: Vec<String>,
+        unreachable: bool,
+    }
+    impl Reach for World {
+        fn loader(&mut self) -> bool {
+            self.crashes >= self.needed
+        }
+        fn crash(&mut self) -> Result<Vec<String>, String> {
+            if self.unreachable {
+                return Err("no route".into());
+            }
+            if self.said.iter().any(|l| l == SAYS_CRASHING) {
+                self.crashes += 1;
+            }
+            Ok(self.said.clone())
+        }
+        fn pause(&mut self, _: Duration) {}
+    }
+
+    #[test]
+    fn fpvos_crashes_until_the_loader_appears() {
+        let world = |needed, said: &[&str]| World { crashes: 0, needed, said: said.iter().map(|s| s.to_string()).collect(), unreachable: false };
+        // three crashes, as the boot guard counts them
+        let mut w = world(3, &[SAYS_CRASHING]);
+        fpvos_to_loader(&mut w, &quiet).unwrap();
+        assert_eq!(w.crashes, 3);
+        // already in the loader: nothing done
+        let mut w = world(0, &[SAYS_CRASHING]);
+        fpvos_to_loader(&mut w, &quiet).unwrap();
+        assert_eq!(w.crashes, 0);
+        // a count started over: one more round, no more
+        let mut w = world(4, &[SAYS_CRASHING]);
+        fpvos_to_loader(&mut w, &quiet).unwrap();
+        let mut w = world(5, &[SAYS_CRASHING]);
+        assert!(fpvos_to_loader(&mut w, &quiet).unwrap_err().contains("did not appear"));
+        assert_eq!(w.crashes, CRASHES);
+        // not fpvOS on a P1 AIO: nothing done to it
+        let mut w = world(3, &["not fpvOS on a P1 AIO: nothing done"]);
+        assert!(fpvos_to_loader(&mut w, &quiet).unwrap_err().contains("did not say"));
+        assert_eq!(w.crashes, 0);
+        // not reachable: said so, nothing changed
+        let mut w = world(3, &[]);
+        w.unreachable = true;
+        assert!(fpvos_to_loader(&mut w, &quiet).unwrap_err().contains("Nothing was changed"));
+    }
+
+    #[test]
+    fn the_crash_command_stays_on_one_line_for_fpvos_shell() {
+        assert!(!CRASH_COMMAND.contains('\n'));
+        assert!(CRASH_COMMAND.contains(SAYS_CRASHING) && CRASH_COMMAND.ends_with("echo c > /proc/sysrq-trigger"));
+        // the check comes before anything is done
+        assert!(CRASH_COMMAND.find("betafpv,p1-aio").unwrap() < CRASH_COMMAND.find("sysrq").unwrap());
     }
 
     #[test]

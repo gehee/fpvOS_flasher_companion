@@ -809,6 +809,23 @@ fn find_stock_bank_unit(log: &dyn Fn(String)) -> Result<Session, String> {
     found.ok_or(last)
 }
 
+/// Ask fpvOS's updater to restart the unit into its USB loader (fpvOS images
+/// from 2026-12-04 on, on a P1 AIO: it writes nothing). Err: refused (an
+/// older image has no such request, and says "invalid command or state"),
+/// or the unit could not be reached.
+pub fn ask_for_loader(log: &dyn Fn(String)) -> Result<(), String> {
+    let mut s = find_stock_bank_unit(log)?;
+    match s.request(CMD_REBOOT, &reboot_payload("loader"), 30_000, 0) {
+        Ok(f) => control_reply(CMD_REBOOT, &f).map(|detail| log(format!("loader: {detail}"))),
+        // lost as it restarts: it may well be on its way
+        Err(ReqErr::Lost(e)) | Err(ReqErr::Timeout(e)) => {
+            log(format!("loader: no answer ({e}): the unit may be restarting"));
+            Ok(())
+        }
+        Err(ReqErr::Other(e)) => Err(e),
+    }
+}
+
 /// A unit on fpvOS back to stock (a STOCK_BANK board: the P1 AIO, the P1
 /// Air): its updater's "stock" request, which checks stock's bank is intact,
 /// selects it and restarts; then the unit is awaited until `on_stock` says it is

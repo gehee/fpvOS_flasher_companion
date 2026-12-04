@@ -799,6 +799,7 @@ impl FlasherCompanionApp {
             Mode::RamBoot => &[Step::Connect, Step::Send, Step::Check, Step::Reboot, Step::Verify, Step::Load, Step::Boot],
             Mode::LoaderStock => &[Step::Verify, Step::Switch],
             Mode::LoaderLog => &[Step::Verify, Step::Load],
+            Mode::FpvosLoaderStock => &[Step::Connect, Step::Reboot, Step::Verify, Step::Switch],
         };
         self.steps = steps.iter().map(|s| (Stage::Run(*s), Mark::Pending)).collect();
         self.enter_stage(Stage::Run(steps[0]));
@@ -1454,12 +1455,16 @@ impl FlasherCompanionApp {
                 "A test start: nothing is written to the AIO's flash, and stock stays selected. Keep the AIO plugged in.",
             ),
             (Phase::Running, Some(Mode::LoaderStock)) => ("Bringing stock back", "In the AIO's USB loader. Keep the AIO plugged in until this finishes."),
+            (Phase::Running, Some(Mode::FpvosLoaderStock)) => (
+                "Bringing stock back",
+                "Through the AIO's USB loader: fpvOS restarts a few times first. Keep the AIO plugged in until this finishes (a few minutes).",
+            ),
             (Phase::Running, Some(Mode::LoaderLog)) => ("Reading the kernel's log", "From the AIO's USB loader; nothing is written. Keep the AIO plugged in."),
             (Phase::Installed(Mode::RamBoot), _) => (
                 "fpvOS started from RAM",
                 "It runs with its files read from the spare bank. Stock is still selected: unplugging the AIO brings stock back. Save the log; then Return to stock can be tried from here, safely.",
             ),
-            (Phase::Installed(Mode::LoaderStock), _) => (
+            (Phase::Installed(Mode::LoaderStock | Mode::FpvosLoaderStock), _) => (
                 "Stock is selected",
                 "fpvOS's boot record is erased, or was not there. Unplug the AIO and its power for five seconds: it starts stock.",
             ),
@@ -1471,7 +1476,7 @@ impl FlasherCompanionApp {
                 "The test start stopped",
                 "Nothing was written to the AIO's flash. Read the message below and save the log.",
             ),
-            (Phase::Failed(_), Some(Mode::LoaderStock | Mode::LoaderLog)) => ("It stopped", "Read the message below and save the log before you unplug the AIO."),
+            (Phase::Failed(_), Some(Mode::LoaderStock | Mode::LoaderLog | Mode::FpvosLoaderStock)) => ("It stopped", "Read the message below and save the log before you unplug the AIO."),
             (Phase::Running, _) => (
                 "Installing fpvOS on the spare bank",
                 "Keep the AIO plugged in until this finishes. Stock stays on its own bank.",
@@ -1554,7 +1559,7 @@ impl FlasherCompanionApp {
             (Phase::Installed(Mode::Bank1), _) => state_word(ui, "fpvOS on spare bank", ACCENT, false),
             (Phase::Installed(Mode::Select | Mode::Install), _) => state_word(ui, "fpvOS installed", ACCENT, false),
             (Phase::Installed(Mode::RamBoot), _) => state_word(ui, "fpvOS running from RAM", ACCENT, false),
-            (Phase::Installed(Mode::LoaderStock), _) => state_word(ui, "Stock selected", ACCENT, false),
+            (Phase::Installed(Mode::LoaderStock | Mode::FpvosLoaderStock), _) => state_word(ui, "Stock selected", ACCENT, false),
             (Phase::Installed(Mode::LoaderLog), _) => state_word(ui, "Log read", ACCENT, false),
             (Phase::Returned(_), _) => state_word(ui, "Stock firmware", ACCENT, false),
             (Phase::Failed(_), _) if self.resume_install => state_word(ui, "Waiting", WARN, false),
@@ -1615,7 +1620,9 @@ impl FlasherCompanionApp {
                     (Some(Mode::RamBoot), Stage::Run(Step::Load)) => "Load fpvOS into memory",
                     (Some(Mode::RamBoot), Stage::Run(Step::Boot)) => "Start fpvOS and wait for it on USB",
                     (Some(Mode::LoaderLog), Stage::Run(Step::Load)) => "Read the kernel's log",
-                    (Some(Mode::LoaderStock), Stage::Run(Step::Switch)) => "Erase fpvOS's boot record",
+                    (Some(Mode::LoaderStock | Mode::FpvosLoaderStock), Stage::Run(Step::Switch)) => "Erase fpvOS's boot record",
+                    (Some(Mode::FpvosLoaderStock), Stage::Run(Step::Connect)) => "Restart fpvOS into the USB loader",
+                    (Some(Mode::FpvosLoaderStock), Stage::Run(Step::Reboot)) => "Open the USB loader",
                     _ => stage_label(stage),
                 };
                 step_row(ui, mark, label, |ui| {
@@ -1818,6 +1825,53 @@ impl FlasherCompanionApp {
                 ui.add_space(8.0);
                 if link(ui, "Start over", QUIET) {
                     self.reset();
+                }
+            }
+            Phase::Failed(why) if self.stock_return && self.run_board == Some(Board::P1Aio) && why.contains("fpvOS did not return the unit to stock") => {
+                ui.add_space(14.0);
+                if !self.confirm_stock {
+                    note_box(ui, DATA, |ui| {
+                        ui.label(body(
+                            "The fpvOS on this AIO does not know its flash layout, so it will not do the return itself. This app can do it from the AIO's USB loader instead.",
+                            13.5,
+                            TEXT,
+                        ));
+                    });
+                    ui.add_space(10.0);
+                    if button(ui, "Return to stock through the USB loader", Look::Solid, true, full) {
+                        self.confirm_stock = true;
+                    }
+                } else {
+                    note_box(ui, WARN, |ui| {
+                        ui.label(caps("Return to stock through the USB loader?", 12.0, WARN));
+                        ui.label(body(
+                            "The app logs in to fpvOS over USB and makes it restart by a crash, up to four times, until the AIO starts its USB loader; that writes nothing. In the loader it finds fpvOS's boot record and stock's, erases only fpvOS's, and reads both back. The AIO then starts stock. fpvOS stays on its bank, unused.",
+                            13.5,
+                            TEXT,
+                        ));
+                    });
+                    ui.add_space(10.0);
+                    let half = Some((ui.available_width() - 10.0) / 2.0);
+                    let mut go = false;
+                    ui.horizontal(|ui| {
+                        if button(ui, "Cancel", Look::Outline, true, half) {
+                            self.confirm_stock = false;
+                        }
+                        go = button(ui, "Yes, return to stock", Look::Solid, true, half);
+                    });
+                    if go {
+                        self.confirm_stock = false;
+                        self.start_aio(ctx, Mode::FpvosLoaderStock);
+                        return;
+                    }
+                }
+                ui.add_space(8.0);
+                if link(ui, "Copy the log for a bug report", DATA) {
+                    ui.ctx().copy_text(self.log.join("\n"));
+                }
+                if let Some(path) = &self.log_file {
+                    ui.add_space(4.0);
+                    ui.label(body(&format!("Also saved as {}", path.display()), 12.5, QUIET));
                 }
             }
             Phase::Failed(_) => {
@@ -2099,7 +2153,7 @@ impl FlasherCompanionApp {
                     ));
                 });
             }
-            Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => {
+            Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog | Mode::FpvosLoaderStock => {
                 if button(ui, "Done", Look::Solid, true, full) {
                     self.reset();
                 }

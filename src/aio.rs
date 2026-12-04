@@ -127,6 +127,10 @@ pub enum Mode {
     LoaderStock,
     /// In the USB loader after a failed start: read the kernel's log (aio_ram).
     LoaderLog,
+    /// On fpvOS whose own updater refuses the return to stock (an older one,
+    /// on a unit it does not know): reach the USB loader through fpvOS, then
+    /// LoaderStock there (aio_ram).
+    FpvosLoaderStock,
 }
 
 impl Mode {
@@ -139,6 +143,7 @@ impl Mode {
             Mode::RamBoot => "ram-boot",
             Mode::LoaderStock => "loader-stock",
             Mode::LoaderLog => "loader-log",
+            Mode::FpvosLoaderStock => "fpvos-loader-stock",
         }
     }
     /// The installer's own steps (`install.sh <arg>` on stock, over SSH).
@@ -151,7 +156,7 @@ impl Mode {
     }
     /// Every step, for the worker line that carries one.
     pub fn from_any(s: &str) -> Option<Mode> {
-        [Mode::Check, Mode::Bank1, Mode::Select, Mode::Install, Mode::RamBoot, Mode::LoaderStock, Mode::LoaderLog].into_iter().find(|m| m.arg() == s)
+        [Mode::Check, Mode::Bank1, Mode::Select, Mode::Install, Mode::RamBoot, Mode::LoaderStock, Mode::LoaderLog, Mode::FpvosLoaderStock].into_iter().find(|m| m.arg() == s)
     }
 }
 
@@ -558,7 +563,7 @@ fn done_lines(mode: Mode) -> &'static [&'static str] {
         Mode::Select => &[SELECTED],
         Mode::Install => &[WRITTEN, SELECTED, SAYS_REBOOT],
         // not installer steps: these never reach here (aio_ram)
-        Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => &[],
+        Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog | Mode::FpvosLoaderStock => &[],
     }
 }
 
@@ -625,7 +630,7 @@ pub(crate) fn report_note(n: Note, total: usize, report: &crate::engine::Report)
 /// the step list along. Returns whether it succeeded.
 pub fn run_gui(password: &str, mode: Mode, report: &crate::engine::Report) -> bool {
     use crate::engine::Update;
-    if matches!(mode, Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog) {
+    if matches!(mode, Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog | Mode::FpvosLoaderStock) {
         return crate::aio_ram::run_gui(password, mode, report);
     }
     let run = || -> Result<(Output, Mode), String> {
@@ -798,7 +803,7 @@ pub fn run_console(mode: Mode, bundle_path: Option<&str>, log_path: Option<&str>
         Mode::Bank1 => say("  Writes fpvOS to the unused bank 1. Stock stays on bank 0 and still boots."),
         Mode::Select => say("  Selects bank 1: from the next power cycle the AIO boots fpvOS."),
         Mode::Install => say("  Writes fpvOS to the unused bank 1, selects it, and restarts the AIO: it boots fpvOS. Stock stays on bank 0."),
-        Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog => {}
+        Mode::RamBoot | Mode::LoaderStock | Mode::LoaderLog | Mode::FpvosLoaderStock => {}
     }
     if mode.switches() && !switch_allowed() {
         return fail(format!("{SWITCH_OFF} (--aio-allow-switch turns it on, for testing.)"));
