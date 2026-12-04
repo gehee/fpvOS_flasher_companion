@@ -227,9 +227,49 @@ static MADE: Mutex<Option<Arc<Made>>> = Mutex::new(None);
 
 /// The bundle: this session's, else the newest fpvOS release for the AIO in
 /// the flasher's catalog (or FPVOS_CATALOG_URL's), downloaded and made.
+/// A test build (built with FPVOS_COMPANION_LOCAL_FIRMWARE set) installs the
+/// P1 AIO's fpvOS only from a file next to the app, `fpvos-p1-aio-….fwu`,
+/// and never downloads it: what a tester is sent is what goes on the unit.
+pub fn local_only() -> bool {
+    option_env!("FPVOS_COMPANION_LOCAL_FIRMWARE").is_some_and(|v| !v.is_empty())
+}
+
+/// The one `fpvos-p1-aio-*.fwu` next to the app. Err: none, or several.
+pub fn local_file() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("where this app is: {e}"))?;
+    let dir = exe.parent().ok_or("where this app is: no folder")?.to_path_buf();
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let n = n.to_ascii_lowercase();
+                n.starts_with("fpvos-p1-aio") && n.ends_with(".fwu")
+            })
+        })
+        .collect();
+    found.sort();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(format!(
+            "This test build installs only the fpvOS file sent with it (fpvos-p1-aio-….fwu), next to the app, and there is none in {}. Put it back there and try again. Nothing was done.",
+            dir.display()
+        )),
+        _ => Err(format!("There are {} fpvOS files (fpvos-p1-aio-….fwu) next to the app, in {}: keep only the one sent with it. Nothing was done.", found.len(), dir.display())),
+    }
+}
+
 pub fn get(report: install::Report, cancel: &AtomicBool) -> Result<Arc<Made>, String> {
     if let Some(m) = MADE.lock().unwrap().clone() {
         return Ok(m);
+    }
+    if local_only() {
+        let path = local_file()?;
+        report(install::Update::Log(format!("firmware: {} (this test build installs only the file next to it; nothing is downloaded)", path.display())));
+        let made = Arc::new(from_file(&path)?);
+        report(install::Update::Log(format!("firmware: checked, fpvOS {}, sha256 {}", made.release, made.fwu_sha256)));
+        *MADE.lock().unwrap() = Some(made.clone());
+        return Ok(made);
     }
     let plan = install::Plan { target: &TARGET, unit: None, file: None, flasher: None };
     let b = install::firmware(&plan, report, cancel)?;

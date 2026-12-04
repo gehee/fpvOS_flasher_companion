@@ -1748,7 +1748,7 @@ impl FlasherCompanionApp {
                                 }
                                 return;
                             }
-                            if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
+                            if !crate::aio_bundle::local_only() && button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
                                 engine::open_url(&crate::page::flasher_url());
                             }
                             if aio {
@@ -1760,7 +1760,7 @@ impl FlasherCompanionApp {
                         }
                         Probe::Known(Err(e)) => {
                             let e = e.clone();
-                            if button(ui, "Open the fpvOS web flasher", Look::Outline, true, full) {
+                            if !crate::aio_bundle::local_only() && button(ui, "Open the fpvOS web flasher", Look::Outline, true, full) {
                                 engine::open_url(&crate::page::flasher_url());
                             }
                             ui.add_space(6.0);
@@ -1803,7 +1803,7 @@ impl FlasherCompanionApp {
                     ui.label(body("For future updates, use the fpvOS web flasher.", 14.0, TEXT));
                 });
                 ui.add_space(16.0);
-                if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
+                if !crate::aio_bundle::local_only() && button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
                     engine::open_url(&crate::page::flasher_url());
                 }
                 ui.add_space(8.0);
@@ -2005,6 +2005,14 @@ impl FlasherCompanionApp {
             ui.add_space(14.0);
         }
         let ready = self.aio_ready();
+        if crate::aio_bundle::local_only() {
+            let what = match crate::aio_bundle::local_file() {
+                Ok(p) => format!("Test build: installs {} only, never a download.", p.file_name().and_then(|n| n.to_str()).unwrap_or("?")),
+                Err(e) => e,
+            };
+            ui.label(body(&what, 12.5, WARN));
+            ui.add_space(10.0);
+        }
         if self.confirm_switch {
             self.aio_install_confirm(ui, ctx);
             return;
@@ -2160,7 +2168,7 @@ impl FlasherCompanionApp {
                 return;
             }
             Mode::Select | Mode::Install => {
-                if button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
+                if !crate::aio_bundle::local_only() && button(ui, "Open the fpvOS web flasher", Look::Solid, true, full) {
                     engine::open_url(&crate::page::flasher_url());
                 }
                 ui.add_space(8.0);
