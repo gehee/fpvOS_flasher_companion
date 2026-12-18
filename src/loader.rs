@@ -153,10 +153,11 @@ struct DeviceDescriptor {
 
 /// Non-intrusively enumerate USB (no open/claim) and report which compatible
 /// devices are connected, as (a stock P1 1d6b:0101 - the classes of its USB
-/// interfaces, empty if unreadable -, SteadyDigital stock 1d6b:0210,
-/// bootloader 1d6b:0100). Used by the UI to show what is plugged in.
-/// What is plugged in: a stock P1 (its interface classes), a stock
-/// SteadyDigital, the bootloader, and a unit already on fpvOS (its updater,
+/// interfaces, empty if unreadable -, a stock Sirius gadget 1d6b:0210 (the
+/// SteadyDigital's or the Draco GND's), bootloader 1d6b:0100). Used by the UI
+/// to show what is plugged in.
+/// What is plugged in: a stock P1 (its interface classes), a stock Sirius
+/// gadget, the bootloader, and a unit already on fpvOS (its updater,
 /// 1d6b:0104, on any board).
 pub fn present() -> (Option<Vec<u8>>, bool, bool, bool) {
     let mut ctx: *mut c_void = std::ptr::null_mut();
@@ -165,7 +166,7 @@ pub fn present() -> (Option<Vec<u8>>, bool, bool, bool) {
     }
     let mut list: *mut *mut c_void = std::ptr::null_mut();
     let n = unsafe { libusb_get_device_list(ctx, &mut list) };
-    let (mut p1, mut sd, mut boot, mut fpvos) = (None, false, false, false);
+    let (mut p1, mut sirius, mut boot, mut fpvos) = (None, false, false, false);
     if n > 0 && !list.is_null() {
         for i in 0..n {
             let dev = unsafe { *list.offset(i) };
@@ -176,7 +177,7 @@ pub fn present() -> (Option<Vec<u8>>, bool, bool, bool) {
             if unsafe { libusb_get_device_descriptor(dev, &mut d) } == 0 && d.id_vendor == VID {
                 match d.id_product {
                     PID => boot = true,
-                    0x0210 => sd = true,
+                    0x0210 => sirius = true,
                     0x0104 => fpvos = true,
                     #[cfg(not(target_os = "windows"))]
                     0x0101 => p1 = Some(interface_classes(dev)),
@@ -189,7 +190,7 @@ pub fn present() -> (Option<Vec<u8>>, bool, bool, bool) {
         unsafe { libusb_free_device_list(list, 1) };
     }
     unsafe { libusb_exit(ctx) };
-    (p1, sd, boot, fpvos)
+    (p1, sirius, boot, fpvos)
 }
 
 // ---- Protocol / layout constants (fpvOS_flasher v2, this unit) --------------
@@ -261,7 +262,8 @@ pub const V1: Layout = Layout {
     short_commands: false,
 };
 
-/// P1 stock 2.x and the SteadyDigital.
+/// P1 stock 2.x, the SteadyDigital and the HGLRC Draco GND — the Draco's
+/// recovery manifest hashes these same four regions, verified on hardware.
 pub const V2: Layout = Layout {
     family: "stock 2.x",
     magic: 0x2feb_ebd0,

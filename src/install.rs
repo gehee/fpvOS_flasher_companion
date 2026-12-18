@@ -83,6 +83,17 @@ pub const TARGETS: &[Target] = &[
         serial: "fpvos-steadydigital",
         units: &[],
     },
+    Target {
+        id: "draco",
+        device: "fpvos-draco",
+        board_id: 1146241871,
+        max_size: 33554432,
+        names: ["kernel.img", "hglrc-draco.dtb", "rootfs.squashfs"],
+        limits: [6291456, 61440, 25165824],
+        hardware: "DRACO_VRX",
+        serial: "fpvos-draco",
+        units: &[],
+    },
 ];
 
 pub fn target(id: &str) -> Option<&'static Target> {

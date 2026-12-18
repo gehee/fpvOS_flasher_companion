@@ -1,0 +1,55 @@
+{
+  "format": 1,
+  "version": "browser-v1",
+  "board": "hglrc-draco",
+  "board_id": 1146241871,
+  "source": "https://github.com/gehee/fpvOS",
+  "source_commit": "5fc383b22cbc0718909c3661ac67ea4d8b014f3c",
+  "build_config": "draco_defconfig + board/skyzone-steadydigital/linux-recovery.fragment (build.sh draco recovery)",
+  "supported_stock_firmware": [
+    "V2.0.0_2007"
+  ],
+  "files": {
+    "kernel.img": {
+      "size": 4271616,
+      "sha256": "1bf903ee30467164ad56c52c887d8b59555e68d23199f9ae692a31d7409e59a6",
+      "address": 608174080
+    },
+    "hglrc-draco.dtb": {
+      "size": 12961,
+      "sha256": "b5362d8642254b956033e567fe6459afc2fd5c7337e80afe4817e4e419ada0a1",
+      "address": 570949632
+    },
+    "recovery-initrd.img": {
+      "size": 1327,
+      "sha256": "31b24a7fe4b028a354328108f9b1a655a5635655680d970e74e15e4ec837f8c2",
+      "address": 637534208
+    }
+  },
+  "bootloaders": {
+    "v2": {
+      "fingerprints": [
+        {
+          "address": 803757016,
+          "size": 64,
+          "sha256": "3f059998c3d1b2f6088ef74287b05398519601401bacc14515d73c91c856eaee"
+        },
+        {
+          "address": 803757472,
+          "size": 64,
+          "sha256": "fb5c0b1747f7e78003f92bba2591dd13b1437cf81a4d2c0b68f52d7fbd394065"
+        },
+        {
+          "address": 803623384,
+          "size": 64,
+          "sha256": "d5e7caa635ba5af4b785d0e665f8ddeccadd6c2f7e3afaa483725954a328992e"
+        },
+        {
+          "address": 803753888,
+          "size": 64,
+          "sha256": "fa1863401a64e73cb609ac67db1e64163a8998c6d83c7672557afcec67709910"
+        }
+      ]
+    }
+  }
+}

@@ -2,8 +2,9 @@
 
 A small native app (macOS and Windows) that installs **fpvOS** on stock units the
 fpvOS web flasher cannot reach from a browser on those systems: the Skyzone
-SteadyDigital, the BETAFPV P1 Air, the VR04 HD and HD Pro goggles and the P1 HD
-VRX (Standard or Nano). It downloads the newest fpvOS for the unit from the web
+SteadyDigital, the BETAFPV P1 Air, the VR04 HD and HD Pro goggles, the P1 HD
+VRX (Standard or Nano) and the HGLRC Draco GND. It downloads the newest fpvOS
+for the unit from the web
 flasher's own list, then installs it over USB. Later updates, and switching back
 to stock, go through the [fpvOS web flasher](https://gehee.github.io/fpvOS_flasher/),
 which works over Web Serial on any OS. The window is styled like the web flasher
@@ -48,8 +49,9 @@ or `--install-only --board <board> ...` for a unit whose installer already runs.
 (Linux).
 
 The recovery bundles (`assets/steadydigital-updater/browser-v1/`,
-`assets/p1-updater/browser-v1/`) and the Chakra Petch fonts (`fonts/`, OFL) are
-copies of the web flasher's own files
+`assets/p1-updater/browser-v1/`, `assets/p1-gnd-updater/browser-v1/`,
+`assets/fpvos-draco-updater/browser-v1/`) and the Chakra Petch fonts (`fonts/`,
+OFL) are copies of the web flasher's own files
 ([fpvOS_flasher](https://github.com/gehee/fpvOS_flasher)), embedded at build time
 and checked against their SHA-256 at startup. `tools/sync-bundles.sh
 <fpvOS_flasher checkout>` refreshes them and repins the hashes in
@@ -147,9 +149,9 @@ hardware.
 
 - **macOS and Windows.** Linux/ChromeOS already have the browser flasher, so the
   app refuses to run there and points at it.
-- **Bootloader layouts are pinned:** the SteadyDigital and a P1 on stock 2.x
-  have the `v2` loader, a P1 on stock 1.0.44 the `v1` one, as in the web
-  flasher. A P1's is found by probing, v1 first (a v1 probe on a v2 loader is
+- **Bootloader layouts are pinned:** the SteadyDigital, the HGLRC Draco GND
+  and a P1 on stock 2.x have the `v2` loader, a P1 on stock 1.0.44 the `v1`
+  one, as in the web flasher. A P1's is found by probing, v1 first (a v1 probe on a v2 loader is
   harmless; a v1 loader that answers is never sent the v2 one). Each must then
   match its pinned fingerprints. A unit whose bootloader does not match is
   refused rather than guessed at.
@@ -158,7 +160,10 @@ hardware.
   their target and provenance before distributing.
 - Verified on hardware: the P1 Air on stock 2.1.2 and the SteadyDigital, from
   macOS and Windows; the P1 Air on stock 1.0.44 from Windows (0.4.2) and macOS
-  (0.4.5), its loader detected (2026-11-23).
+  (0.4.5), its loader detected (2026-11-23). The Draco GND's `v2` bootloader
+  and recovery set were verified on hardware over the web flasher
+  (2026-12-14 and 2026-12-17); the app drives them as it drives the P1 Air's
+  `v2` boot line.
 - **Every stock P1 has one USB id** (`1d6b:0101`) and one bootloader
   (`1d6b:0100`): the air unit and the ground units (the VR04 goggles, the
   P1 HD VRX), with a recovery for each kind. On stock the app tells the kind by the
@@ -170,6 +175,13 @@ hardware.
   kind shows, or the unit is already in the bootloader, the app asks. In the
   terminal: `--board p1-air | p1-gnd`, refused when a stock unit's interfaces
   say it is the other kind.
+- **The Draco GND shares the SteadyDigital's stock USB id** (`1d6b:0210`) and
+  the same Artosyn composite gadget, so on stock the app asks which of the two
+  it is (in the terminal: `--board steadydigital | draco`). Its recovery is
+  the flasher's `fpvos-draco-updater` set: the `v2` bootloader layout and RAM
+  destinations the SteadyDigital's, its own `hglrc-draco.dtb`, and the P1
+  Air's `v2` boot line. Its stock is 2.x only, so its loader is the `v2` one
+  alone.
 - **Which ground unit is never asked.** The VR04 HD FPV Goggles, the VR04 HD
   Pro FPV Goggles and the P1 HD VRX (Standard and Nano) get the same recovery, with a
   device tree for any ground unit. Which unit it is comes from the fpvOS

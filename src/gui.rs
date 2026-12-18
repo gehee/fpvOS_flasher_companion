@@ -322,6 +322,7 @@ fn hardware_name(hw: &str) -> &'static str {
         "P1_SKY" => "BETAFPV P1 Air",
         "P1_GND" => "BETAFPV P1 ground unit",
         "SteadyDigital" => "Skyzone SteadyDigital",
+        "DRACO_VRX" => "HGLRC Draco GND",
         "Gnd485" => "Caddx Ascent VRX",
         _ => "A unit on fpvOS",
     }
@@ -1164,7 +1165,9 @@ impl FlasherCompanionApp {
         let name = match (shown, &self.phase, self.detected) {
             (Some(Board::P1Gnd), _, _) if self.unit_pick.is_some() => self.unit_pick.map(|u| u.name).unwrap_or(""),
             (Some(b), _, _) => b.label(),
-            (None, Phase::Idle, Detected::StockOneOf(_)) => "BETAFPV P1",
+            (None, Phase::Idle, Detected::StockOneOf(list)) => {
+                if list.contains(&Board::Draco) { "SteadyDigital or Draco GND" } else { "BETAFPV P1" }
+            }
             (None, Phase::Idle, Detected::Bootloader) => "Unknown unit",
             (None, Phase::Idle, Detected::Fpvos) => match &self.probe {
                 Probe::Known(Ok(install::FpvosUnit::Installed { hardware, .. }))
@@ -1475,6 +1478,8 @@ impl FlasherCompanionApp {
             "found" => self.detected = Detected::Stock(Board::SteadyDigital),
             "bootloader" => self.detected = Detected::Bootloader,
             "stock-p1" => self.detected = Detected::StockOneOf(&Board::STOCK_P1),
+            "stock-sirius" => self.detected = Detected::StockOneOf(&Board::STOCK_SIRIUS),
+            "stock-draco" => self.detected = Detected::Stock(Board::Draco),
             "stock-p1-gnd" => {
                 self.detected = Detected::Stock(Board::P1Gnd);
                 self.unit_pick = vrx;

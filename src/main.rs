@@ -1,7 +1,7 @@
 //! fpvOS Flasher Companion: installs fpvOS on stock units the web flasher cannot reach from a browser.
 //!
 //! Boots a stock unit (Skyzone SteadyDigital, BETAFPV P1 Air, VR04 goggles,
-//! P1 HD VRX) into fpvOS recovery mode so the fpvOS web
+//! P1 HD VRX, HGLRC Draco GND) into fpvOS recovery mode so the fpvOS web
 //! flasher can take over and install over USB. By default it opens a native
 //! window (`gui`); `--cli` runs the same flow in the terminal. The recovery
 //! logic lives in `engine`, which drives the `loader` (libusb) and reports
@@ -42,7 +42,7 @@ fn attach_console() {}
 
 fn print_help() {
     println!(
-        "fpvOS Flasher Companion: install fpvOS on a stock unit (SteadyDigital, P1 Air, VR04 goggles, P1 HD VRX)\n\n\
+        "fpvOS Flasher Companion: install fpvOS on a stock unit (SteadyDigital, P1 Air, VR04 goggles, P1 HD VRX, Draco GND)\n\n\
          Usage: fpvos-flasher-companion [--cli] [--board <board>] [--unit <unit>] [--file <bundle.fwu>]\n\n\
          Default opens a window; --cli runs in the terminal. It downloads the newest fpvOS\n\
          for the unit from the fpvOS web flasher ({}), restarts the unit into\n\
@@ -52,8 +52,9 @@ fn print_help() {
          Windows: the first time, it installs the WinUSB driver for the bootloader\n\
                   (1D6B 0100) after one Windows prompt; Zadig is the fallback.\n\n\
          --cli       run in the terminal instead of opening a window.\n\
-         --board     steadydigital, p1-air or p1-gnd (the VR04 goggles and the P1 HD\n\
-         \x20           VRX). Needed for a unit already in its bootloader.\n\
+         --board     steadydigital, p1-air, p1-gnd or draco (the VR04 goggles and\n\
+         \x20           the P1 HD VRX; the HGLRC Draco GND). Needed for a unit\n\
+         \x20           already in its bootloader.\n\
          --unit      p1-gnd: goggles, goggles-pro or vrx (each has its own fpvOS).\n\
          --file      install this .fwu instead of downloading one.\n\
          --install-only  only the install, on a unit whose installer already runs.\n\
@@ -214,7 +215,7 @@ fn main() {
             engine::Detected::Stock(b) => Some(b),
             engine::Detected::StockOneOf(list) => {
                 eprintln!(
-                    "A stock BETAFPV P1 is connected, and its USB interfaces do not say whether it is the air unit or a ground unit. Pass --board {}.",
+                    "A stock unit is connected, and its USB interfaces do not say which one it is. Pass --board {}.",
                     engine::Board::ids(list)
                 );
                 std::process::exit(2);

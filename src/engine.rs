@@ -2,10 +2,12 @@
 //! `Update` stream so either the CLI or the GUI can drive it. All USB work
 //! happens on whatever thread calls `run_recovery`.
 //!
-//! The SteadyDigital and a P1 on stock 2.x share the Artosyn "v2" U-Boot HID
-//! loader; a P1 on stock 1.0.44 has the "v1" one, which the loader finds by
-//! probing (v1 first). Otherwise only the stock USB id, the embedded recovery
-//! bundle, and the loader's per-frame sizes differ.
+//! The SteadyDigital, the HGLRC Draco GND and a P1 on stock 2.x share the
+//! Artosyn "v2" U-Boot HID loader; a P1 on stock 1.0.44 has the "v1" one,
+//! which the loader finds by probing (v1 first). Otherwise only the stock
+//! USB id, the embedded recovery bundle, and the loader's per-frame sizes
+//! differ. The Draco GND's stock is the SteadyDigital's USB id (1d6b:0210)
+//! and gadget, so on stock the two are told apart by the user.
 //!
 //! A P1 is the air unit or a ground unit (the VR04 goggles, the P1 HD VRX), each
 //! kind with its own recovery. All have one stock USB id and one bootloader:
@@ -21,15 +23,15 @@ use crate::loader::{Layout, Loader, DTB_ADDR, INITRD_ADDR, KERNEL_ADDR, V1, V2};
 const SD_KERNEL: &[u8] = include_bytes!("../assets/steadydigital-updater/browser-v1/kernel.img");
 const SD_DTB: &[u8] = include_bytes!("../assets/steadydigital-updater/browser-v1/skyzone-steadydigital.dtb");
 const SD_INITRD: &[u8] = include_bytes!("../assets/steadydigital-updater/browser-v1/recovery-initrd.img");
-const SD_KERNEL_SHA: &str = "ef7cd529f3d8a7b58faceaa11417e3b9901b3015c051406eaf949424cd44bac7";
-const SD_DTB_SHA: &str = "3f7fff2882a1454368cb4231a600fce023447300d21fca421e05ee4751e346e3";
+const SD_KERNEL_SHA: &str = "d27aa43cf3f981dc8b064db1a2226172615decb8d1d126b549ffacb43005a445";
+const SD_DTB_SHA: &str = "5f14a74844890ad7dbe2f0769cc8ed1d41c0f5f751623e07f76729dd945ef05b";
 const SD_INITRD_SHA: &str = "70d994a5c110d6be877007f4a371f8c01a6c5bd0a252767c3cfbc37c3d2f1858";
 
 const P1_KERNEL: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/kernel.img");
 const P1_DTB: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/betafpv-p1-air.dtb");
 const P1_INITRD: &[u8] = include_bytes!("../assets/p1-updater/browser-v1/recovery-initrd.img");
-const P1_KERNEL_SHA: &str = "e297dd7bd3186f40328a61b7cb22b2bdd2b23989ae1364a3efa962b4bc8069d3";
-const P1_DTB_SHA: &str = "3705ab92b1a93af1099ebabb5c45dfc7a7c6d0f011623b16962213b7ef6862d0";
+const P1_KERNEL_SHA: &str = "a1bb626b045f799874f6bb98ba99755ae722c15cb3d2fc5c0a45d739bc2994c9";
+const P1_DTB_SHA: &str = "03b4b724a4331886ec5b7e15d472104b0763d4af7b6db9ef88be5605f7e3574c";
 const P1_INITRD_SHA: &str = "46e3972df53c49ccb32cfe7806ea1920c083b83f2b99387ef4739c6804fa66df";
 
 // The P1 ground units: one recovery, its device tree for any of them.
@@ -39,6 +41,14 @@ const P1G_INITRD: &[u8] = include_bytes!("../assets/p1-gnd-updater/browser-v1/re
 const P1G_KERNEL_SHA: &str = "ab5935c57103459fcf8751bdde068bcd488777aff48b1c925e2e4a77892c9cb7";
 const P1G_DTB_SHA: &str = "e95e474ba826ecf2b29b4809343c3667ff1193dedb13c55b358ff64114c23779";
 const P1G_INITRD_SHA: &str = "c2e84af285799781395b46363407c2178c93ccc647a2eb09053f7532f517b344";
+
+// The HGLRC Draco GND: the v2 loader the SteadyDigital's, its own device tree.
+const DRACO_KERNEL: &[u8] = include_bytes!("../assets/fpvos-draco-updater/browser-v1/kernel.img");
+const DRACO_DTB: &[u8] = include_bytes!("../assets/fpvos-draco-updater/browser-v1/hglrc-draco.dtb");
+const DRACO_INITRD: &[u8] = include_bytes!("../assets/fpvos-draco-updater/browser-v1/recovery-initrd.img");
+const DRACO_KERNEL_SHA: &str = "1bf903ee30467164ad56c52c887d8b59555e68d23199f9ae692a31d7409e59a6";
+const DRACO_DTB_SHA: &str = "b5362d8642254b956033e567fe6459afc2fd5c7337e80afe4817e4e419ada0a1";
+const DRACO_INITRD_SHA: &str = "31b24a7fe4b028a354328108f9b1a655a5635655680d970e74e15e4ec837f8c2";
 
 // What a P1's bootloader is told before `bootm` on the v2 loader, in commands
 // of at most 15 characters: keep the DTB/initrd where they were loaded, and
@@ -70,6 +80,9 @@ pub enum Board {
     P1Air,
     /// The VR04 goggles or the P1 HD VRX (Standard, Nano): one recovery for all of them.
     P1Gnd,
+    /// The HGLRC Draco GND (the "Draco VRX"): stock 2.x's v2 bootloader, the
+    /// SteadyDigital's layout and fingerprints, its own device tree.
+    Draco,
 }
 
 impl Board {
@@ -78,6 +91,7 @@ impl Board {
             Board::SteadyDigital => "Skyzone SteadyDigital",
             Board::P1Air => "BETAFPV P1 Air",
             Board::P1Gnd => "BETAFPV VR04 goggles or P1 HD VRX",
+            Board::Draco => "HGLRC Draco GND",
         }
     }
     pub fn id(self) -> &'static str {
@@ -85,21 +99,27 @@ impl Board {
             Board::SteadyDigital => "steadydigital",
             Board::P1Air => "p1-air",
             Board::P1Gnd => "p1-gnd",
+            Board::Draco => "draco",
         }
     }
     pub fn from_id(s: &str) -> Option<Board> {
         Board::ALL.into_iter().find(|b| b.id() == s)
     }
-    pub const ALL: [Board; 3] = [Board::SteadyDigital, Board::P1Air, Board::P1Gnd];
+    pub const ALL: [Board; 4] = [Board::SteadyDigital, Board::P1Air, Board::P1Gnd, Board::Draco];
     /// What a stock P1 (1d6b:0101) may be when its interfaces say nothing.
     pub const STOCK_P1: [Board; 2] = [Board::P1Air, Board::P1Gnd];
+    /// What a stock Sirius gadget (1d6b:0210) may be: the SteadyDigital or the
+    /// Draco GND — the same Artosyn composite gadget, alike over USB.
+    pub const STOCK_SIRIUS: [Board; 2] = [Board::SteadyDigital, Board::Draco];
     /// The ids, for a usage line.
     pub fn ids(boards: &[Board]) -> String {
         boards.iter().map(|b| b.id()).collect::<Vec<_>>().join(" | ")
     }
-    // Stock USB product ids (vendor is always 0x1d6b): SteadyDigital 0x0210,
-    // every P1 0x0101. All bootloaders are 0x0100, so a board can only be
-    // told apart while still in stock mode (see detect / loader::present).
+    // Stock USB product ids (vendor is always 0x1d6b): SteadyDigital and the
+    // Draco GND 0x0210, every P1 0x0101. All bootloaders are 0x0100, so a
+    // board can only be told apart while still in stock mode (see detect /
+    // loader::present) — and the two 0x0210 units are the same composite
+    // gadget, so on stock only the user can say which of them it is.
     //
     // The P1 ground units' U-Boot is the P1 Air's build for build (the vendor's
     // packages differ in the build date and the board device tree), so they
@@ -112,7 +132,7 @@ impl Board {
     fn read_chunk(self) -> usize {
         match self {
             Board::SteadyDigital => 8,
-            Board::P1Air | Board::P1Gnd => 16,
+            Board::P1Air | Board::P1Gnd | Board::Draco => 16,
         }
     }
     /// Data bytes per write frame where the board fixes it; None: the
@@ -120,14 +140,15 @@ impl Board {
     fn write_chunk(self) -> Option<usize> {
         match self {
             Board::SteadyDigital => Some(15),
-            Board::P1Air | Board::P1Gnd => None,
+            Board::P1Air | Board::P1Gnd | Board::Draco => None,
         }
     }
     /// The bootloaders the board may have, in probing order (see
-    /// Loader::set_candidates): a P1's v1 first, then v2.
+    /// Loader::set_candidates): a P1's v1 first, then v2. The Draco GND's
+    /// stock is 2.x only, so it has the v2 one alone, as the SteadyDigital's.
     fn bootloaders(self) -> &'static [&'static Layout] {
         match self {
-            Board::SteadyDigital => &[&V2],
+            Board::SteadyDigital | Board::Draco => &[&V2],
             Board::P1Air | Board::P1Gnd => &[&V1, &V2],
         }
     }
@@ -136,6 +157,7 @@ impl Board {
             Board::SteadyDigital => (SD_KERNEL, SD_KERNEL_SHA),
             Board::P1Air => (P1_KERNEL, P1_KERNEL_SHA),
             Board::P1Gnd => (P1G_KERNEL, P1G_KERNEL_SHA),
+            Board::Draco => (DRACO_KERNEL, DRACO_KERNEL_SHA),
         }
     }
     fn dtb(self) -> (&'static [u8], &'static str) {
@@ -143,6 +165,7 @@ impl Board {
             Board::SteadyDigital => (SD_DTB, SD_DTB_SHA),
             Board::P1Air => (P1_DTB, P1_DTB_SHA),
             Board::P1Gnd => (P1G_DTB, P1G_DTB_SHA),
+            Board::Draco => (DRACO_DTB, DRACO_DTB_SHA),
         }
     }
     fn initrd(self) -> (&'static [u8], &'static str) {
@@ -150,6 +173,7 @@ impl Board {
             Board::SteadyDigital => (SD_INITRD, SD_INITRD_SHA),
             Board::P1Air => (P1_INITRD, P1_INITRD_SHA),
             Board::P1Gnd => (P1G_INITRD, P1G_INITRD_SHA),
+            Board::Draco => (DRACO_INITRD, DRACO_INITRD_SHA),
         }
     }
     /// U-Boot commands sent before `bootm` on the v2 loader, or none to leave
@@ -172,7 +196,10 @@ impl Board {
         ];
         match self {
             Board::SteadyDigital => Vec::new(),
-            Board::P1Air => P1_AIR_BOOTARGS.iter().chain(P1_BOOT_ENV.iter()).copied().collect(),
+            // The Draco recovery takes the same line: the browser's Draco
+            // boot sends these very settings (its v2 boot line), verified on
+            // hardware with the recovery this bundle carries.
+            Board::P1Air | Board::Draco => P1_AIR_BOOTARGS.iter().chain(P1_BOOT_ENV.iter()).copied().collect(),
             Board::P1Gnd => P1_BOOT_ENV.to_vec(),
         }
     }
@@ -232,7 +259,8 @@ pub enum Detected {
     /// A board in stock firmware (ready to put into recovery).
     Stock(Board),
     /// A unit in stock firmware that is one of these, alike over USB: the
-    /// user says which (a P1 whose interfaces did not say).
+    /// user says which (a P1 whose interfaces did not say, or a stock Sirius
+    /// gadget: the SteadyDigital's or the Draco GND's).
     StockOneOf(&'static [Board]),
     /// A unit already in the Artosyn bootloader — board can't be told apart.
     Bootloader,
@@ -516,9 +544,10 @@ mod platform {
     const REBOOT_PACKET: [u8; 9] = [0xaa, 0x05, 0x00, 0x1d, 0x00, 0x00, 0xcc, 0xeb, 0xaa];
 
     pub fn detect() -> Detected {
-        let (p1, sd, boot, fpvos) = crate::loader::present();
-        if sd {
-            Detected::Stock(Board::SteadyDigital)
+        let (p1, sirius, boot, fpvos) = crate::loader::present();
+        if sirius {
+            // The SteadyDigital's and the Draco GND's stock: the same gadget.
+            Detected::StockOneOf(&Board::STOCK_SIRIUS)
         } else if let Some(classes) = p1 {
             super::stock_p1(&classes)
         } else if boot {
@@ -630,15 +659,16 @@ mod platform {
     use std::time::{Duration, Instant};
 
     const BOOTLOADER: &str = "VID_1D6B&PID_0100";
-    const STOCK_SD: &str = "VID_1D6B&PID_0210";
+    const STOCK_SIRIUS: &str = "VID_1D6B&PID_0210";
     const STOCK_P1: &str = "VID_1D6B&PID_0101";
     const REBOOT_PACKET: [u8; 9] = [0xAA, 0x05, 0x00, 0x1D, 0x00, 0x00, 0xCC, 0xEB, 0xAA];
 
     pub fn detect() -> Detected {
         let devices = win::usb_devices();
         let has = |id: &str| devices.iter().any(|d| d.instance.contains(id));
-        if has(STOCK_SD) {
-            Detected::Stock(Board::SteadyDigital)
+        if has(STOCK_SIRIUS) {
+            // The SteadyDigital's and the Draco GND's stock: the same gadget.
+            Detected::StockOneOf(&Board::STOCK_SIRIUS)
         } else if has(STOCK_P1) {
             super::stock_p1(&win::interface_classes(&devices, STOCK_P1))
         } else if has(BOOTLOADER) {
@@ -667,7 +697,7 @@ mod platform {
     // stock serial port is present.
     /// The unit's stock serial port is still there.
     pub fn stock_port_present() -> bool {
-        win::com_port(&[STOCK_SD, STOCK_P1]).is_some()
+        win::com_port(&[STOCK_SIRIUS, STOCK_P1]).is_some()
     }
 
     /// The bootloader (1d6b:0100) is on USB.
@@ -676,7 +706,7 @@ mod platform {
     }
 
     pub fn enter_loader(report: &Report) -> Result<bool, String> {
-        let Some(port) = win::com_port(&[STOCK_SD, STOCK_P1]) else {
+        let Some(port) = win::com_port(&[STOCK_SIRIUS, STOCK_P1]) else {
             report(Update::Status("No stock serial port found; assuming the unit is already in the bootloader.".into()));
             return Ok(false);
         };
@@ -893,6 +923,10 @@ mod tests {
         let unknown = stock_p1(&[]);
         assert!(consistent(Board::P1Air, unknown) && consistent(Board::P1Gnd, unknown));
         assert!(!consistent(Board::SteadyDigital, unknown));
+        // the stock Sirius gadget: either of its two boards, never a P1
+        let sirius = Detected::StockOneOf(&Board::STOCK_SIRIUS);
+        assert!(consistent(Board::SteadyDigital, sirius) && consistent(Board::Draco, sirius));
+        assert!(!consistent(Board::P1Air, sirius) && !consistent(Board::P1Gnd, sirius));
         // the bootloader says nothing: the user's word stands
         for b in Board::ALL {
             assert!(consistent(b, Detected::Bootloader) && consistent(b, Detected::None));
@@ -914,5 +948,13 @@ mod tests {
         let has = |needle: &[u8]| P1G_DTB.windows(needle.len()).any(|w| w == needle);
         assert!(has(b"betafpv,p1-gnd\0"));
         assert!(!has(b"betafpv,p1-goggle") && !has(b"betafpv,p1-nano-vrx"));
+    }
+
+    #[test]
+    fn the_draco_recovery_names_the_draco() {
+        // its own device tree, and no other board's
+        let has = |needle: &[u8]| DRACO_DTB.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"hglrc,draco-vrx\0"));
+        assert!(!has(b"betafpv,p1") && !has(b"skyzone"));
     }
 }
